@@ -27,3 +27,4 @@ node_modules/
 /local-search/.profile-*/
 /local-search/.build-budgeted-rollback-*/
 /local-search/.parked-build.*/
+/local-search/.specialists-rollout/

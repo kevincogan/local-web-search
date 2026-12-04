@@ -1,8 +1,6 @@
 import { inflateSync } from 'node:zlib';
-import { parse } from 'node-html-parser';
-import { curlAdvisoryWindow, pauseProjectSource, reserveProjectSource, retryAfter, terms } from './engine-routing.mjs';
+import { pauseProjectSource, reserveProjectSource, retryAfter, terms } from './engine-routing.mjs';
 import { fetchBoundedPublicBytes } from './url-reader.js';
-import { datedCurlAdvisoryExcerpt, selectEvidence } from './evidence-select.mjs';
 
 // A combined search may read one original page on reviewed documentation paths.
 // The standalone reader still applies its regular URL, size, and timeout limits.
@@ -11,9 +9,6 @@ const paths = new Map([
     ['docs.python.org', /^\/3(?:\.(?:1[1-9]|[2-9]\d))?\/(?:library|reference|howto|tutorial|using)\//u],
     ['developer.mozilla.org', /^\/[a-z]{2,3}(?:-[a-z0-9]{2,8})?\/docs\/Web\//iu],
     ['kubernetes.io', /^\/docs\//u],
-    ['specs.opencontainers.org', /^\/(?:image|runtime|distribution)-spec(?:\/[a-z0-9-]+)?\/?$/u],
-    ['github.com', /^\/nodejs\/undici\/blob\/v\d+\.\d+\.\d+\/docs\/docs\/api\/[A-Za-z0-9_-]+\.md$/u],
-    ['www.sqlite.org', /^\/[a-z0-9_]+\.html$/u],
     ['www.python-httpx.org', /^\/(?:(?:advanced\/[a-z0-9_-]+|api|async|compatibility|environment_variables|exceptions|logging|quickstart)\/)?$/u],
 ]);
 
@@ -36,8 +31,6 @@ const REDHAT_CSAF = 'https://access.redhat.com/hydra/rest/securitydata/csaf.json
 const REDHAT_CSAF_KEY = 'redhat-security-data';
 const HTTPX_INDEX = 'https://www.python-httpx.org/search/search_index.json';
 const HTTPX_ORIGIN = new URL(HTTPX_INDEX).origin;
-const GITHUB_DOCS_SEARCH = 'https://docs.github.com/api/search/v1';
-const IETF_DOCUMENTS = 'https://datatracker.ietf.org/api/v1/doc/document/';
 const INVENTORY_COMPRESSED_LIMIT = 256 * 1024;
 const INVENTORY_TEXT_LIMIT = 2 * 1024 * 1024;
 let inventory = null;
@@ -153,73 +146,23 @@ export async function httpxDocsLeads(query, intent, remaining, signal) {
     return [...pages.values()].sort((left, right) => right.rank - left.rank).slice(0, 3).map(row => row.lead);
 }
 
-export function githubDocsSearch(query, intent) {
-    if (intent.category !== 'known-site' || intent.site?.hostname !== 'docs.github.com' ||
-        /\b(?:inurl|intitle|filetype):|\b(?:enterprise (?:server|cloud)|GHES|GHEC)\b|(^|\s)!/iu.test(query) ||
-        /\/enterprise-(?:server|cloud)@/iu.test(intent.site.pathname ?? '')) return null;
-    const text = query.trim().replace(/^site:\S+\s*/iu, '');
-    if (!text || text.length > 200) return null;
-    const url = new URL(GITHUB_DOCS_SEARCH);
-    url.search = new URLSearchParams({query: text, client_name: 'open-source-web-search', language: 'en', size: '25'});
-    const product = /^(?:GitHub )?(actions|codespaces|copilot|packages|pages)\b/iu.exec(text)?.[1]?.toLowerCase();
-    return {url, product};
-}
-
-export async function githubDocsLeads(query, intent, remaining, signal) {
-    const lookup = githubDocsSearch(query, intent);
-    if (!lookup || remaining < 500) return [];
-    try {
-        const {bytes} = await fetchPacedBytes('github-docs-search', lookup.url.href, 64 * 1024, Math.min(2200, remaining), signal);
-        const records = bytes && JSON.parse(Buffer.from(bytes).toString('utf8'))?.hits;
-        if (!Array.isArray(records)) return [];
-        const leads = new Map();
-        for (const row of records.slice(0, 25)) {
-            const href = row?.url ?? row?.href;
-            if (typeof href !== 'string' || typeof row?.title !== 'string') continue;
-            const address = URL.parse(href, lookup.url);
-            if (!address || address.origin !== lookup.url.origin || address.username || address.password || address.search || address.hash ||
-                !/^\/en\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\/?$/u.test(address.pathname) ||
-                !withinSite(address, intent.site) || leads.has(address.href)) continue;
-            const productMatch = Boolean(lookup.product && address.pathname.startsWith(`/en/${lookup.product}/`));
-            leads.set(address.href, {url: address.href, title: row.title, source_index: lookup.url.href,
-                productMatch, content: '', engines: [], score: 1});
-        }
-        return [...leads.values()].sort((a, b) => Number(b.productMatch) - Number(a.productMatch)).slice(0, 5)
-            .map(({productMatch, ...lead}) => lead);
-    } catch {
-        return [];
-    }
-}
-
 export function advisoryIndex(intent, query) {
-    if (!intent.dateWindow) return undefined;
-    const openshift = /\bOpenShift\b/iu.test(query) &&
-        !/\b(?:AI|Virtualization|Dedicated|MicroShift|ROSA|Operators?|Dev Spaces)\b/iu.test(query);
-    const kernel = /\b(?:RHEL|Red Hat Enterprise Linux)\b/iu.test(query) && /\bkernel\b/iu.test(query);
-    if (intent.advisory && !intent.site && openshift !== kernel &&
-        !/\b(?:CVE-|RHSA[-:]\d|v?\d+\.\d+)/iu.test(query)) {
+    if (intent.advisory && !intent.site && /\b(?:RHEL|Red Hat Enterprise Linux)\b/iu.test(query) &&
+        /\bkernel\b/iu.test(query) && !/\b(?:CVE-|RHSA[-:]\d|v?\d+\.\d+)/iu.test(query)) {
         const day = (time) => new Date(time).toISOString().slice(0, 10);
         const [start, end] = intent.dateWindow;
         const from = day(start), to = day(end);
-        const pkg = openshift ? 'rhcos-x86_64' : 'kernel';
-        const count = openshift ? 5 : 2;
         const url = new URL(REDHAT_CSAF);
-        url.search = new URLSearchParams({package: pkg, after: day(start - 86400000),
-            before: day(end + 86400000), per_page: String(count)});
-        return {url: url.href, fetchLeads: (remaining, signal) => redHatAdvisories(url.href, from, to, count, openshift, remaining, signal),
-            ...(openshift && {leadDetail: 'The publisher index covers only advisories involving the RHCOS package. Open an original advisory to verify affected products, versions and dates.'})};
+        url.search = new URLSearchParams({package: 'kernel', after: day(start - 86400000),
+            before: day(end + 86400000), per_page: '2'});
+        return {url: url.href, fetchLeads: (remaining, signal) => kernelAdvisories(url.href, from, to, remaining, signal)};
     }
     const entry = intent.advisory && !intent.site && advisoryIndexes.get(intent.publisher?.[1]);
-    if (intent.advisory && intent.publisher?.[1] === 'openssl-library.org' &&
-        !/\b(?:CVE-|v?\d+\.\d+|LibreSSL|BoringSSL|Debian|Ubuntu|Red Hat|RHEL)\b|\b(?:on|for)\s+(?:Windows|Linux|macOS)\b/iu.test(query)) {
-        const url = intent.publisher[2];
-        if (!withinSite(new URL(url), intent.site)) return undefined;
-        return {url, fetchLeads: (remaining, signal) => openSslAdvisories(url, intent.dateWindow, remaining, signal)};
-    }
     if (!entry) return undefined;
     if (entry.selectExcerpt === datedGoReleaseExcerpt)
         return {...entry, version: /\bGo\s+(\d+\.\d+(?:\.\d+)?)(?![\w.])/iu.exec(query)?.[1]};
-    if (entry.selectExcerpt === datedCurlAdvisoryExcerpt && !curlAdvisoryWindow(query, intent)) return undefined;
+    if (entry.selectExcerpt === datedCurlAdvisoryExcerpt &&
+        /\b(?:v?\d+\.\d+(?:\.\d+)?|CVE-\d{4}-\d{4,})\b/iu.test(query)) return undefined;
     if (entry.versionedNotes)
         return {...entry, version: /\bPostgreSQL\s+v?(\d{1,2}(?:\.\d{1,3}){0,2})(?![\w.])/iu.exec(query)?.[1]};
     if (!entry.inlineReleaseDates) return entry;
@@ -227,46 +170,17 @@ export function advisoryIndex(intent, query) {
     return version ? {...entry, version} : undefined;
 }
 
-async function openSslAdvisories(index, window, remaining, signal) {
-    try {
-        const {bytes, unavailable} = await fetchPacedBytes('openssl-advisory-index', index, 256 * 1024, Math.min(2200, remaining), signal);
-        if (!bytes) return {state: unavailable ? 'provider_unavailable' : 'insufficient_evidence', leads: []};
-        const rows = parse(Buffer.from(bytes).toString('utf8')).querySelectorAll('tbody tr');
-        const leads = new Map();
-        for (const row of rows) {
-            const dateLabel = row.querySelector('td')?.text.trim();
-            if (!/^\d{1,2} [A-Z][a-z]{2} \d{4}$/u.test(dateLabel ?? '')) continue;
-            const date = Date.parse(`${dateLabel} UTC`);
-            if (!Number.isFinite(date) || date < window[0] || date > window[1]) continue;
-            const parsed = new Date(date);
-            if (parsed.getUTCDate() !== Number(dateLabel.split(' ', 1)[0])) continue;
-            const day = parsed.toISOString().slice(0, 10);
-            const path = `/news/secadv/${day.replaceAll('-', '')}.txt`;
-            if (!row.querySelectorAll('a').some(link => link.getAttribute('href') === path && link.text.trim() === 'Security Advisory')) continue;
-            const url = new URL(path, index).href;
-            leads.set(day, {url, title: `OpenSSL Security Advisory (${day})`, listed_date: day,
-                source_index: index, engines: [], content: '', score: 1});
-        }
-        return {state: 'insufficient_evidence', leads: [...leads.values()].sort((a, b) => b.listed_date.localeCompare(a.listed_date)).slice(0, 5)};
-    } catch {
-        return {state: 'provider_unavailable', leads: []};
-    }
-}
-
-async function redHatAdvisories(url, from, to, count, openshift, remaining, signal) {
+async function kernelAdvisories(url, from, to, remaining, signal) {
     try {
         const {bytes, unavailable} = await fetchPacedBytes(REDHAT_CSAF_KEY, url, 96 * 1024, Math.min(2500, remaining), signal);
         const records = bytes ? JSON.parse(Buffer.from(bytes).toString('utf8')) : [];
         const leads = [];
-        for (const row of Array.isArray(records) ? records.slice(0, count) : []) {
+        for (const row of Array.isArray(records) ? records.slice(0, 2) : []) {
             const id = row?.RHSA;
             const date = typeof row?.released_on === 'string' && row.released_on.slice(0, 10);
             if (typeof id !== 'string' || !/^RHSA-\d{4}:\d+$/u.test(id) ||
                 !/^\d{4}-\d{2}-\d{2}$/u.test(date) || date < from || date > to) continue;
-            if (openshift && (!Array.isArray(row.released_packages) ||
-                !row.released_packages.some(pkg => typeof pkg === 'string' && pkg.startsWith('rhcos-x86_64-')))) continue;
-            const title = openshift ? `${id} Red Hat advisory mentioning RHCOS` : `${id} Red Hat kernel advisory`;
-            leads.push({url: `https://access.redhat.com/errata/${id}`, title,
+            leads.push({url: `https://access.redhat.com/errata/${id}`, title: `${id} Red Hat kernel advisory`,
                 listed_date: date, source_index: url, engines: [], content: '', score: 1});
         }
         return {state: unavailable ? 'provider_unavailable' : 'insufficient_evidence', leads};
@@ -297,50 +211,6 @@ export function exactTechnicalRecord(query, intent) {
     if (site && url.hostname !== site.hostname && !url.hostname.endsWith('.' + site.hostname)) return undefined;
     if (site?.pathname && url.pathname !== site.pathname && !url.pathname.startsWith(site.pathname + '/')) return undefined;
     return {url: url.href, title};
-}
-
-export function ietfSearch(query, intent) {
-    if (intent.category === 'fresh' || /(^|\s)!|\b(?:inurl|intitle|filetype):/iu.test(query) ||
-        (!intent.site && /\bsite:/iu.test(query))) return null;
-    const host = intent.site?.hostname;
-    if (host && !['ietf.org', 'datatracker.ietf.org', 'rfc-editor.org', 'www.rfc-editor.org'].includes(host)) return null;
-    const text = query.replace(/^site:\S+\s*/iu, '');
-    if (!host && !/\b(?:IETF|RFCs?|OAuth|HTTP\/?[123]?|DNS|TLS|QUIC|SMTP|TCP|BGP|SSH)\b/iu.test(text)) return null;
-    const context = /^(?:IETF|RFCS?|HTTP|DNS|TLS|QUIC|SMTP|TCP|BGP|SSH|IPV[46]|URLS?|API|CODE|FLOW|DOCS)$/u;
-    const topics = [...new Set(text.match(/\b[A-Z][A-Z\d]{3,11}\b/gu) ?? [])].filter(word => !context.test(word));
-    if (topics.length !== 1) return null;
-    const [topic] = topics;
-    const url = new URL(IETF_DOCUMENTS);
-    url.search = new URLSearchParams({name__startswith: 'rfc', abstract__icontains: topic, limit: '8'});
-    return {url, topic, datatracker: host === 'ietf.org' || host === 'datatracker.ietf.org'};
-}
-
-export async function ietfLeads(query, intent, remaining, signal) {
-    const lookup = ietfSearch(query, intent);
-    if (!lookup || remaining < 500) return [];
-    try {
-        const {bytes} = await fetchPacedBytes('ietf-datatracker', lookup.url.href, 64 * 1024, Math.min(1800, remaining), signal);
-        const records = bytes && JSON.parse(Buffer.from(bytes).toString('utf8'))?.objects;
-        const word = new RegExp(`\\b${lookup.topic}\\b`, 'iu');
-        const leads = new Map();
-        for (const record of Array.isArray(records) ? records.slice(0, 8) : []) {
-            if (typeof record?.name !== 'string' || !/^rfc[1-9]\d{0,4}$/u.test(record.name) ||
-                typeof record.title !== 'string' || record.title.length > 240 || typeof record.abstract !== 'string' ||
-                !word.test(record.abstract)) continue;
-            const initials = record.title.split(/[\s-]+/u).filter(part => !/^(?:a|an|and|by|for|of|the|to)$/iu.test(part))
-                .map(part => part[0]).join('').toUpperCase();
-            if (!word.test(record.title) && !initials.startsWith(lookup.topic)) continue;
-            const address = lookup.datatracker ? `https://datatracker.ietf.org/doc/html/${record.name}`
-                : `https://www.rfc-editor.org/rfc/${record.name}.html`;
-            if (withinSite(new URL(address), intent.site)) {
-                leads.set(address, {url: address, title: record.title, source_index: lookup.url.href,
-                    engines: [], content: '', score: 1});
-            }
-        }
-        return [...leads.values()].slice(0, 3);
-    } catch {
-        return [];
-    }
 }
 
 export function datedAdvisoryLeads(markdown, entry, window) {
@@ -380,8 +250,7 @@ export function datedAdvisoryLeads(markdown, entry, window) {
             }
         }
     }
-    // Versioned release notes give readers the fix details before the announcement summary.
-    return [...notes.values(), ...results.values()].slice(0, 5);
+    return [...results.values(), ...notes.values()].slice(0, 5);
 }
 
 function datedGoReleaseExcerpt(markdown, window, version) {
@@ -396,6 +265,28 @@ function datedGoReleaseExcerpt(markdown, window, version) {
     return releases.sort((left, right) => right.date - left.date).slice(0, 4).map(entry => entry.text).join('\n\n');
 }
 
+function datedCurlAdvisoryExcerpt(markdown, window) {
+    const lines = markdown.split('\n');
+    const cells = (line) => line.trim().slice(1, -1).split('|').map(cell => cell.replaceAll('**', '').trim());
+    const header = lines.findIndex(line => /^\s*\|.*\|\s*$/u.test(line) && cells(line).includes('Vulnerability') &&
+        cells(line).includes('Published'));
+    if (header < 0 || !/^\s*\|[\s|:-]+\|\s*$/u.test(lines[header + 1] ?? '')) return '';
+    const columns = cells(lines[header]);
+    const disclosure = columns.indexOf('Vulnerability');
+    const published = columns.indexOf('Published');
+    const matching = [];
+    for (const line of lines.slice(header + 2)) {
+        if (!/^\s*\|.*\|\s*$/u.test(line)) break;
+        const row = cells(line);
+        if (row.length !== columns.length || !/\bCVE-\d{4}-\d{4,}\b/u.test(row[disclosure]) ||
+            !/^\d{4}-\d{2}-\d{2}$/u.test(row[published])) continue;
+        const date = Date.parse(row[published]);
+        if (date >= window[0] && date <= window[1]) matching.push({date, text: line});
+    }
+    return matching.length ? [lines[header], lines[header + 1],
+        ...matching.sort((left, right) => right.date - left.date).slice(0, 4).map(row => row.text)].join('\n') : '';
+}
+
 function postgresReleaseVersions(title) {
     const releases = /^PostgreSQL\s+(.+?)\s+Released\b/iu.exec(title)?.[1];
     return (releases?.split(/,\s*|\s+and\s+/u) ?? [])
@@ -403,128 +294,19 @@ function postgresReleaseVersions(title) {
         .filter(part => /^\d{1,2}\.\d{1,3}(?:\.\d{1,3})?$/u.test(part));
 }
 
-function withinSite(url, site) {
-    return !site || ((url.hostname === site.hostname || url.hostname.endsWith('.' + site.hostname)) &&
-        (!site.pathname || url.pathname === site.pathname || url.pathname.startsWith(site.pathname + '/')));
-}
-
 function allowed(url, site) {
     return url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.search &&
         !/%(?:2f|5c|25)|\/files\//iu.test(url.pathname) && paths.get(url.hostname)?.test(url.pathname) === true &&
-        withinSite(url, site);
+        (!site || ((url.hostname === site.hostname || url.hostname.endsWith('.' + site.hostname)) &&
+            (!site.pathname || url.pathname === site.pathname || url.pathname.startsWith(site.pathname + '/'))));
 }
 
-export function postgresSqlSearch(query, intent) {
-    if (intent.category === 'fresh' || /(^|\s)!|\b(?:inurl|intitle|filetype):/iu.test(query) ||
-        (!intent.site && /\bsite:/iu.test(query))) return null;
-    const product = /\bPostgreSQL\s+/iu.exec(query);
-    if (!product) return null;
-    const command = /^(?:(\d{1,2}(?:\.\d{1,2})?)\s+)?(?:`([A-Za-z][^`\n]{0,129})`|([A-Z][A-Z\d_]*(?: [A-Z][A-Z\d_]*)*))/u
-        .exec(query.slice(product.index + product[0].length));
-    if (!command) return null;
-    const version = command[1] ?? 'current';
-    const prefix = (command[2] ?? command[3]).trim().toUpperCase().replaceAll(/\s+/gu, ' ');
-    const url = new URL(`https://www.postgresql.org/docs/${version}/sql-commands.html`);
-    if (intent.site && !allowed(url, intent.site)) return null;
-    return {url, prefix, directory: `/docs/${version}/`};
-}
-
-export async function postgresSqlLead(query, intent, remaining, signal) {
-    const lookup = postgresSqlSearch(query, intent);
-    if (!lookup || remaining < 500) return null;
-    try {
-        const {bytes} = await fetchPacedBytes('postgres-sql-index', lookup.url.href, 128 * 1024, Math.min(2200, remaining), signal);
-        if (!bytes) return null;
-        const document = parse(Buffer.from(bytes).toString('utf8'));
-        let best;
-        for (const link of document.querySelectorAll('dt .refentrytitle a')) {
-            const title = link.text.trim().replaceAll(/\s+/gu, ' ');
-            if (!title || title.length <= (best?.title.length ?? 0) ||
-                !(lookup.prefix === title || lookup.prefix.startsWith(title + ' '))) continue;
-            const href = link.getAttribute('href');
-            if (!/^sql-[a-z0-9-]+\.html$/u.test(href ?? '')) continue;
-            const url = new URL(href, lookup.url);
-            if (url.pathname.startsWith(lookup.directory) && allowed(url, intent.site)) {
-                best = {url: url.href, title, source_index: lookup.url.href, content: '', engines: [], score: 1};
-            }
-        }
-        return best ?? null;
-    } catch {
-        return null;
-    }
-}
-
-function currentPostgresChapter(hit, url, intent, query) {
-    if (!query || intent.category !== 'known-site' || !['postgresql.org', 'www.postgresql.org'].includes(intent.site?.hostname) ||
-        url.hostname !== 'www.postgresql.org' || !/\bChapter\s+\d/iu.test(hit.title) ||
-        /\b(?:PostgreSQL|postgres|version|v)\s*\d+\b|\b\d{1,2}\.\d{1,2}\b/iu.test(query)) return null;
-    const chapter = /^\/docs\/\d+(?:\.\d+)?\/([a-z0-9-]+\.html)$/u.exec(url.pathname);
-    if (!chapter) return null;
-    const current = new URL(`/docs/current/${chapter[1]}`, url);
-    return allowed(current, intent.site) ? current : null;
-}
-
-function postgresChapterLeads(packet, chapter, intent) {
-    if (packet?.state !== 'publisher_excerpt') return [];
-    const toc = packet.excerpt.split(/^\*{0,2}Table of Contents\*{0,2}\s*$/imu)[1];
-    if (!toc) return [];
-    const leads = new Map();
-    for (const line of toc.trim().split(/\n\s*\n/u).slice(0, 64)) {
-        const link = /^\[([^\]\n]+)\]\(([^\s)]+)\)$/u.exec(line.trim());
-        if (!link) break;
-        const [, title, href] = link;
-        const url = URL.parse(href, chapter);
-        if (!url || url.origin !== chapter.origin || !/^\/docs\/current\/[a-z0-9-]+\.html$/u.test(url.pathname) ||
-            !allowed(url, intent.site)) continue;
-        const keywords = new Set(terms(title));
-        const matches = intent.originalTerms.filter(term => keywords.has(term)).length;
-        const section_url = url.hash ? url.href : undefined;
-        url.hash = '';
-        if (matches < 2 || url.href === chapter.href) continue;
-        const previous = leads.get(url.href);
-        if (!previous || matches > previous.matches)
-            leads.set(url.href, {url: url.href, title, section_url, source_index: chapter.href, matches});
-    }
-    return [...leads.values()].sort((left, right) => right.matches - left.matches).slice(0, 2)
-        .map(({url, title, section_url, source_index}) => ({url, title, section_url, source_index, content: '', engines: [], score: 1}));
-}
-
-async function ociPublisherEvidence(target, read, query) {
-    const pending = {state: 'candidate_leads', publisher_url: target.href,
-        detail: 'The specification body requires a separate publisher read.'};
-    if (!query || /\bv?\d+\.\d+(?:\.\d+)?\b/iu.test(query)) return pending;
-    const shell = await read(target.href, next => next.href === target.href, true);
-    if (shell.state !== 'publisher_excerpt') return shell;
-    const source = /This content is served from\s+\[[^\]\n]+\]\((https:\/\/github\.com\/opencontainers\/[^\s)]+)\)/iu.exec(shell.excerpt);
-    if (!source) {
-        return {...shell, excerpt: selectEvidence(shell.excerpt, query.replace(/^site:\S+\s*/iu, ''), 2400)};
-    }
-    const repository = target.pathname.split('/')[1];
-    const sourceUrl = URL.parse(source[1]);
-    const match = sourceUrl && !sourceUrl.search && !sourceUrl.hash &&
-        /^\/opencontainers\/([a-z-]+)\/blob\/v\d+\.\d+\.\d+\/[a-zA-Z0-9-]+\.md$/u.exec(sourceUrl.pathname);
-    return {...pending, state: 'insufficient_evidence',
-        ...(match?.[1] === repository && {source_link: source[1]})};
-}
-
-export async function bundlePublisherEvidence(result, intent, remaining, read, query = '') {
-    if (intent.category !== 'fresh' && remaining >= 500) {
+export async function bundlePublisherEvidence(result, intent, remaining, read) {
+    if (intent.category !== 'fresh' && remaining >= 500 && result.search_assessment?.status !== 'partial_leads') {
         for (const hit of result.results) {
             const target = URL.parse(hit.url);
             if (!target || !allowed(target, intent.site)) continue;
-            if (target.hostname === 'specs.opencontainers.org') return ociPublisherEvidence(target, read, query);
-            const chapter = currentPostgresChapter(hit, target, intent, query);
-            if (chapter) {
-                const packet = await read(chapter.href, next => next.href === chapter.href, true);
-                const leads = postgresChapterLeads(packet, chapter, intent);
-                return {state: 'candidate_leads', publisher_url: chapter.href, leads,
-                    detail: leads.length ? 'Open an original documentation section before citing its facts.'
-                        : 'The current chapter did not supply a matching section link.'};
-            }
-            const knownDocumentation = (target.hostname === 'www.sqlite.org' && intent.publisher?.[1] === 'sqlite.org') ||
-                (target.hostname === 'github.com' && intent.originalTerms.includes('undici'));
-            if (result.search_assessment?.status !== 'partial_leads' || knownDocumentation)
-                return read(hit.url, next => next.origin === target.origin && allowed(next, intent.site));
+            return read(hit.url, next => next.origin === target.origin && allowed(next, intent.site));
         }
     }
     return {state: result.results.length ? 'candidate_leads' : result.search_assessment?.evidence_state ?? 'insufficient_evidence',

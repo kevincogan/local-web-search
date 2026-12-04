@@ -1,0 +1,166 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -16,6 +16,7 @@
+ import { initializeDiagnosticSanitizer, sanitizeDiagnosticText, sanitizeErrorForTransport, } from "./diagnostic-sanitizer.js";
+ import { writeDiagnostic } from "./diagnostic-output.js";
+ import { parseBoundedInteger, parseStrictInteger } from "./env-int.js";
++import { classifyReadError, readFooter, readMetadata, successReadOutcome } from "./read-outcome.js";
+ import { validateBrowserSolverEnvironment } from "./browser-solver-config.js";
+ import { MCPSearXNGError } from "./error-handler.js";
+ import { assertSafeOutput } from "./credential-output.js";
+@@ -300,16 +301,22 @@
+         const detail = evidence.state === "source_not_found"
+             ? "The publisher reported that this address was missing."
+             : "The requested page could not be read.";
+-        return errorToolResult(JSON.stringify({ ...evidence, detail }));
++        return errorToolResult(JSON.stringify({ ...evidence, detail,
++            read_outcome: classifyReadError(error?.message) }));
+     }
+     // Heading listings return before the reader applies its character pagination.
++    const rawLength = text.length;
+     text = text.slice(0, maxLength);
++    const metadata = readMetadata(rawLength, maxLength, args.startChar ?? 0);
+     if (evidence) {
++        Object.assign(evidence, metadata);
++        if (evidence.state === "publisher_excerpt")
++            evidence.read_outcome = successReadOutcome(metadata.chars_returned);
+         evidence[evidence.state === "publisher_excerpt" ? "excerpt" : "detail"] = text;
+         return evidence.state === "publisher_unavailable"
+             ? errorToolResult(JSON.stringify(evidence)) : textToolResult(JSON.stringify(evidence));
+     }
+-    return textToolResult(text);
++    return textToolResult(text + readFooter(metadata));
+ }
+ const TOOL_DEFINITIONS = {
+     huggingface_catalog: {
+@@ -365,8 +372,8 @@
+         description: "Search a single named specialist or the serial general web chain. Do not send engines and categories together. For the general chain, put date terms in query instead of using time_range.",
+         inputSchema: { ...searchTool.inputSchema, properties: {
+             ...props,
+-            ...(props.engines && { engines: { ...props.engines, description: "Exactly one enabled SearXNG engine. Omit categories when selecting an engine." } }),
+-            ...(props.categories && { categories: { ...props.categories, description: "Exactly one enabled category. Omit engines when selecting a category." } }),
++            ...(props.engines && { engines: { ...props.engines, description: "One enabled SearXNG engine. Call searxng_instance_info first; strict mode rejects unknown engines with the enabled list. Omit engines to use the configured policy chain; explicit engines bypass policy routing, assessment and relaxation." } }),
++            ...(props.categories && { categories: { ...props.categories, description: "One enabled SearXNG category. Call searxng_instance_info first; strict mode rejects unknown categories with the enabled list. Omit categories to use the configured policy chain." } }),
+             ...(props.pages && { pages: { ...props.pages, description: "This profile permits only one page per call.", maximum: 1 } }),
+             ...(props.time_range && { time_range: { ...props.time_range, description: "Use only with one explicit engine that advertises time-range support. For the general chain, include date terms in query and omit time_range." } }),
+         } },
+--- a/dist/search.js
++++ b/dist/search.js
+@@ -246,6 +246,49 @@
+             "Omit time_range or use an engine-specific query filter; this adapter will not silently change the requested filter.");
+     }
+ }
++export function explicitRoutingMetadata(filters) {
++    return filters && filters.engines
++        ? { routing: "explicit", explicit_engine: filters.engines }
++        : null;
++}
++export function computeAutomated(filters, env = process.env) {
++    const flag = String(env.OSWS_EXPLICIT_ENGINES_VIA_POLICY ?? "").toLowerCase();
++    return automaticSearch(filters)
++        || ((flag === "1" || flag === "true")
++            && Boolean(filters && filters.engines) && !filters.categories);
++}
++export function describeEngineValidationError(knownEngines, requested) {
++    const asked = typeof requested === "string" && requested.trim() ? ` (${requested.trim()})` : "";
++    const names = knownEngines == null
++        ? null
++        : [...(knownEngines instanceof Set ? knownEngines : Array.isArray(knownEngines) ? knownEngines : [])]
++            .filter(name => typeof name === "string" && name.trim() !== "")
++            .map(name => name.trim())
++            .sort();
++    if (names === null)
++        return `Cannot validate requested engines${asked}: SearXNG /config is unavailable. Omit engines to use the configured search policy, or call searxng_instance_info and retry.`;
++    if (!names.length)
++        return `Cannot validate requested engines${asked}: SearXNG reported no enabled engines. Omit engines to use the configured search policy, or call searxng_instance_info.`;
++    const shown = names.slice(0, 20).join(", ");
++    const suffix = names.length > 20 ? ` (+${names.length - 20} more)` : "";
++    return `Cannot validate requested engines${asked}. Enabled engines: ${shown}${suffix}. Omit engines to use the configured search policy, or call searxng_instance_info for details.`;
++}
++export function describeCategoryValidationError(knownCategories, requested) {
++    const asked = typeof requested === "string" && requested.trim() ? ` (${requested.trim()})` : "";
++    const names = knownCategories == null
++        ? null
++        : [...(knownCategories instanceof Set ? knownCategories : Array.isArray(knownCategories) ? knownCategories : [])]
++            .filter(name => typeof name === "string" && name.trim() !== "")
++            .map(name => name.trim())
++            .sort();
++    if (names === null)
++        return `Cannot validate requested categories${asked}: SearXNG /config is unavailable. Omit categories to use the configured search policy, or call searxng_instance_info and retry.`;
++    if (!names.length)
++        return `Cannot validate requested categories${asked}: SearXNG reported no enabled categories. Omit categories to use the configured search policy, or call searxng_instance_info.`;
++    const shown = names.slice(0, 20).join(", ");
++    const suffix = names.length > 20 ? ` (+${names.length - 20} more)` : "";
++    return `Cannot validate requested categories${asked}. Enabled categories: ${shown}${suffix}. Omit categories to use the configured search policy, or call searxng_instance_info for details.`;
++}
+ async function normalizeSearchFilters(mcpServer, categories, engines) {
+     const strict = process.env.SEARXNG_STRICT_FILTERS === "true";
+     const effectiveCategories = categories !== undefined && categories.trim() !== "" ? categories : undefined;
+@@ -268,7 +311,7 @@
+         knownCategories = await getKnownCategories(mcpServer);
+         if (strict && (knownCategories === null || !splitCommaSeparated(effectiveCategories).length ||
+             splitCommaSeparated(effectiveCategories).some(value => !buildCanonicalLookup(knownCategories).has(value.toLowerCase()))))
+-            throw new MCPSearXNGError("Cannot validate requested categories against SearXNG configuration.");
++            throw new MCPSearXNGError(describeCategoryValidationError(knownCategories, effectiveCategories));
+         if (knownCategories === null) {
+             return {
+                 categories: effectiveCategories,
+@@ -282,7 +325,7 @@
+         knownEngines = await getKnownEngines(mcpServer);
+         if (strict && (knownEngines === null || !splitCommaSeparated(effectiveEngines).length ||
+             splitCommaSeparated(effectiveEngines).some(value => !buildCanonicalLookup(knownEngines).has(value.toLowerCase()))))
+-            throw new MCPSearXNGError("Cannot validate requested engines against SearXNG configuration.");
++            throw new MCPSearXNGError(describeEngineValidationError(knownEngines, effectiveEngines));
+         if (knownEngines === null) {
+             return {
+                 categories: effectiveCategories,
+@@ -754,8 +797,13 @@
+     }
+     if (process.env.SEARXNG_STRICT_FILTERS === "true" && /(^|\s)!/u.test(query))
+         throw new MCPSearXNGError("Use explicit engines or categories instead of bang selectors.");
++    const requestedEngine = typeof engines === "string" && engines.trim() ? engines.trim() : undefined;
+     const filters = await normalizeSearchFilters(mcpServer, categories, engines);
+-    const automated = automaticSearch(filters);
++    // Optional: computeAutomated applies the automated path (intent
++    // classification, relevance assessment, bounded relaxation) to explicit
++    // general-engine requests without changing the requested engine.
++    // Default off unless OSWS_EXPLICIT_ENGINES_VIA_POLICY=true.
++    const automated = computeAutomated(filters);
+     const route = planSearch(filters, pageno, pageCount, time_range, query);
+     await validateTimeRangeSupport(mcpServer, filters.engines, time_range);
+     // Build detailed log message with all parameters
+@@ -822,6 +870,9 @@
+         ? await (automated ? shareSearch(cacheArgs, route, routed, refresh, SEARCH_TIMEOUT_MS) : routed())
+         : await fetchSearchPages(mcpServer, instances, request, fanoutEnabled, pageCount);
+     let data = pageResult.data;
++    const routingMetadata = explicitRoutingMetadata({engines: requestedEngine});
++    if (routingMetadata)
++        data = { ...data, ...routingMetadata };
+     const { servedBy, hasCleanEmptyResponse, failedPages } = pageResult;
+     const pageFailureNote = failedPages.length ? `Search pages unavailable: ${failedPages.join(", ")}. Results may be incomplete.` : "";
+     const redactedServedBy = servedBy.map(redactSearxngInstanceUrl);
+@@ -851,7 +902,7 @@
+         if (result_detail === "full")
+             assertSafeOutput(JSON.stringify({ ...data, results: slicedResults }));
+         const result = result_detail === "compact"
+-            ? JSON.stringify({ results: compactJsonResults(slicedResults, maxResultChars), ...(engineFailures.length ? { unresponsive_engines: engineFailures } : {}), ...(data.engine_attempts ? { engine_attempts: data.engine_attempts } : {}), ...(data.search_assessment ? { search_assessment: data.search_assessment } : {}), ...(data.search_cache ? { search_cache: data.search_cache } : {}), ...(failedPages.length ? { failedPages } : {}) }, null, 2)
++            ? JSON.stringify({ results: compactJsonResults(slicedResults, maxResultChars), ...(engineFailures.length ? { unresponsive_engines: engineFailures } : {}), ...(data.engine_attempts ? { engine_attempts: data.engine_attempts } : {}), ...(data.search_assessment ? { search_assessment: data.search_assessment } : {}), ...(data.search_cache ? { search_cache: data.search_cache } : {}), ...(data.routing ? { routing: data.routing, explicit_engine: data.explicit_engine } : {}), ...(data.pacing_events ? { pacing_events: data.pacing_events } : {}), ...(failedPages.length ? { failedPages } : {}) }, null, 2)
+             : JSON.stringify({
+                 ...data,
+                 results: truncateSearchResults(slicedResults, maxResultChars),
+--- a/dist/types.js
++++ b/dist/types.js
+@@ -171,11 +171,11 @@
+             },
+             categories: {
+                 type: "string",
+-                description: "Comma-separated SearXNG categories. Live /config capabilities are aggregated across reachable instances; prefer searxng_instance_info categories.common for consistent multi-instance results. Values in categories.available are best-effort and may only be honored by some instances. Known values are normalized case-insensitively; unknown values are forwarded trimmed so SearXNG can ignore or honor them. If /config is unavailable, values are forwarded as-is with a warning. If omitted, each instance uses its server-side default.",
++                description: "One enabled SearXNG category. Call searxng_instance_info first and prefer categories.common. When SEARXNG_STRICT_FILTERS=true, unknown or unverifiable categories are rejected with the list of enabled categories. Omit categories to use the configured search policy chain.",
+             },
+             engines: {
+                 type: "string",
+-                description: "Comma-separated SearXNG engine names to query (e.g. 'google,bing,ddg'). Live /config capabilities are aggregated across reachable instances; prefer searxng_instance_info engines.common.enabled for consistent multi-instance results. Values in engines.available.enabled are best-effort and may only be honored by some instances. Known values are normalized case-insensitively; unknown values are forwarded trimmed so SearXNG can ignore or honor them. If /config is unavailable, values are forwarded as-is with a warning. If omitted, each instance uses its server-side default.",
++                description: "One enabled SearXNG engine name. Call searxng_instance_info first and prefer engines.common.enabled. When SEARXNG_STRICT_FILTERS=true, unknown or unverifiable engines are rejected with the list of enabled engines. Omit engines to use the configured search policy chain; explicit engines bypass policy routing, relevance assessment and query relaxation.",
+             },
+             response_format: {
+                 type: "string",

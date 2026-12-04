@@ -2,7 +2,7 @@
 +++ b/dist/search.js
 @@ -1,4 +1,5 @@
  import { parse } from "node-html-parser";
-+import { automaticSearch, nextEligibleGeneralSource, planSearch, searchInOrder, shareSearch } from "./engine-routing.mjs";
++import { automaticSearch, planSearch, searchInOrder, shareSearch } from "./engine-routing.mjs";
  import { getEngineTimeRangeSupport, getKnownCategories, getKnownEngines } from "./instance-info.js";
  import { applySearchRequestConfig, fetchSearxng } from "./proxy.js";
  import { logMessage } from "./logging.js";
@@ -43,7 +43,7 @@
 +    const SEARCH_TIMEOUT_MS = deadline ? Math.max(1, Math.min(configuredTimeout, Math.floor(deadline - performance.now()))) : configuredTimeout;
      const responseMaxBytes = resolveSearxngResponseMaxBytes(mcpServer);
      const instances = getSearxngInstances();
-@@ -797,11 +801,30 @@
+@@ -797,11 +801,25 @@
          instances,
          searxngFanout: fanoutEnabled,
      };
@@ -69,11 +69,6 @@
 +        ? await (automated ? shareSearch(cacheArgs, route, routed, refresh, SEARCH_TIMEOUT_MS) : routed())
 +        : await fetchSearchPages(mcpServer, instances, request, fanoutEnabled, pageCount);
      let data = pageResult.data;
-+    // Cache search leads, and check fallback availability against current shared state.
-+    const nextEngine = automated && data.results.length && nextEligibleGeneralSource(route, data.engine_attempts);
-+    if (nextEngine) {
-+        data = { ...data, search_assessment: { ...data.search_assessment, next_engine: nextEngine } };
-+    }
      const { servedBy, hasCleanEmptyResponse, failedPages } = pageResult;
      const pageFailureNote = failedPages.length ? `Search pages unavailable: ${failedPages.join(", ")}. Results may be incomplete.` : "";
 @@ -811,7 +829,8 @@
@@ -152,7 +147,7 @@
 -import { performWebSearch } from "./search.js";
 +import { getSearchTimeoutMs, performWebSearch } from "./search.js";
 +import { classifySearch } from "./engine-routing.mjs";
-+import { advisoryIndex, bundlePublisherEvidence, datedAdvisoryLeads, exactTechnicalRecord, githubDocsLeads, httpxDocsLeads, ietfLeads, postgresSqlLead, pythonInventoryLead } from "./evidence-bundle.mjs";
++import { advisoryIndex, bundlePublisherEvidence, datedAdvisoryLeads, exactTechnicalRecord, httpxDocsLeads, pythonInventoryLead } from "./evidence-bundle.mjs";
  import { HF_CATALOG_TOOL, validCatalogArgs, readHuggingFaceCatalog } from "./huggingface-catalog.mjs";
  import { performSearchSuggestions } from "./suggestions.js";
  import { checkStartupCapabilities, fetchInstanceInfo } from "./instance-info.js";
@@ -168,7 +163,7 @@
      // Convert empty strings to undefined for optional string parameters
      if (urlArgs.section === "")
          urlArgs.section = undefined;
-@@ -149,10 +156,124 @@
+@@ -149,10 +156,107 @@
          throw new ProtocolError(ProtocolErrorCode.InvalidParams, sanitizeDiagnosticText(`Unknown tool: ${name}`));
      return definition.validate(args) ? undefined : definition.invalidArguments;
  }
@@ -181,14 +176,8 @@
 +        publisher_index: leads[0].source_index, publisher_pages_verified: false,
 +    }, publisher_evidence: {
 +        state: "candidate_leads", publisher_url: leads[0].source_index,
-+        detail: data.search_assessment?.publisher_read_used ? "The available read located a documentation section. Its contents are unverified." : "The publisher index identifies documentation sections. Open the original record before citing its facts.",
++        detail: "The publisher index identifies documentation sections. Open the original record before citing its facts.",
 +    } }));
-+}
-+function markPublisherRead(assessment, state) {
-+    const result = { ...assessment, evidence_state: state, publisher_pages_verified: state === "publisher_excerpt",
-+        publisher_read_used: true };
-+    delete result.next_engine;
-+    return result;
 +}
 +async function executeWebSearch(mcpServer, args, signal) {
      if (!isSearXNGWebSearchArgs(args))
@@ -197,16 +186,11 @@
 +    const bundled = args.include_evidence === true;
 +    const deadline = bundled ? performance.now() + getSearchTimeoutMs(mcpServer) : 0;
 +    const intent = bundled ? classifySearch(args.query) : null;
-+    if (intent?.explicitDates && !intent.dateWindow) {
-+        return textToolResult(JSON.stringify({
-+            results: [], engine_attempts: [],
-+            publisher_evidence: { state: "insufficient_evidence", detail: "Provide a valid date range that starts on or before today." },
-+        }));
-+    }
 +    const allowCatalogue = bundled && !args.engines && (!args.categories || args.categories === "general") &&
 +        !args.time_range && !args.refresh && (args.min_score ?? 0) <= 1 && (args.pageno ?? 1) === 1 && (args.pages ?? 1) === 1;
 +    const englishCatalogue = allowCatalogue && (!args.language || /^all$|^en(?:-|$)/iu.test(args.language));
 +    const direct = allowCatalogue && exactTechnicalRecord(args.query, intent);
++    let directFailure;
 +    if (direct) {
 +        const read = await executeUrlRead(mcpServer, { url: direct.url, evidenceQuery: args.query.slice(0, 360),
 +            responseFormat: "evidence", maxLength: 2400 }, signal, {
@@ -214,20 +198,13 @@
 +            timeout: Math.max(1, Math.min(2500, Math.floor(deadline - performance.now()))),
 +        });
 +        const packet = JSON.parse(read.content[0].text);
-+        const results = packet.state === "publisher_excerpt" ? [{ ...direct, score: 1, engines: [], content: "" }] : [];
-+        return textToolResult(JSON.stringify({ results, engine_attempts: [],
-+            search_assessment: markPublisherRead({ intent: intent.category }, packet.state), publisher_evidence: packet }));
++        if (packet.state === "publisher_excerpt") {
++            const results = [{ ...direct, score: 1, engines: [], content: "" }];
++            return textToolResult(JSON.stringify({ results, engine_attempts: [], publisher_evidence: packet }));
++        }
++        directFailure = packet;
 +    }
-+    if (englishCatalogue) {
-+        const standards = await ietfLeads(args.query, intent, Math.floor(deadline - performance.now()), signal);
-+        if (standards.length)
-+            return documentationLeads({ results: [], engine_attempts: [], search_assessment: { intent: intent.category } }, standards, args.num_results ?? 5);
-+        const sql = await postgresSqlLead(args.query, intent, Math.floor(deadline - performance.now()), signal);
-+        if (sql)
-+            return documentationLeads({ results: [], engine_attempts: [], search_assessment: { intent: intent.category } }, [sql], args.num_results ?? 5);
-+        const github = await githubDocsLeads(args.query, intent, Math.floor(deadline - performance.now()), signal);
-+        if (github.length)
-+            return documentationLeads({ results: [], engine_attempts: [], search_assessment: { intent: intent.category } }, github, args.num_results ?? 5);
++    if (englishCatalogue && !directFailure) {
 +        const leads = await httpxDocsLeads(args.query, intent, Math.floor(deadline - performance.now()), signal);
 +        if (leads.length)
 +            return documentationLeads({ results: [], engine_attempts: [], search_assessment: { intent: intent.category } }, leads, args.num_results ?? 5);
@@ -236,6 +213,10 @@
 +    if (!bundled)
 +        return textToolResult(result);
 +    const data = JSON.parse(result);
++    if (directFailure) {
++        return textToolResult(JSON.stringify({ ...data, direct_record: directFailure,
++            publisher_evidence: data.results.length ? { state: "candidate_leads", detail: "Search leads need an original record read." } : directFailure }));
++    }
 +    const remaining = Math.floor(deadline - performance.now());
 +    if (englishCatalogue && data.search_assessment?.intent === "known-site" && data.search_assessment.status !== "relevant_leads") {
 +        const symbol = await pythonInventoryLead(args.query, intent, remaining, signal);
@@ -243,7 +224,6 @@
 +    }
 +    const index = allowCatalogue && advisoryIndex(intent, args.query);
 +    if (index && remaining >= 500 && data.search_assessment?.status !== "relevant_leads") {
-+        const readUsed = !index.fetchLeads;
 +        const packet = index.fetchLeads ? await index.fetchLeads(remaining, signal)
 +            : JSON.parse((await executeUrlRead(mcpServer, { url: index.url, responseFormat: "evidence", maxLength: 12000 }, signal, {
 +            allowDestination: url => url.href === index.url,
@@ -254,8 +234,8 @@
 +            if (excerpt) {
 +                const release = { url: index.url, title: index.title, content: "", engines: [], score: 1 };
 +                return textToolResult(JSON.stringify({ ...data, results: [release, ...data.results.filter(hit => hit.url !== index.url)].slice(0, args.num_results ?? 5),
-+                    search_assessment: markPublisherRead({ ...data.search_assessment, status: "relevant_leads",
-+                        publication_date_verified: false }, "publisher_excerpt"),
++                    search_assessment: { ...data.search_assessment, status: "relevant_leads", evidence_state: "publisher_excerpt",
++                        publisher_pages_verified: true, publication_date_verified: false },
 +                    publisher_evidence: { ...packet, excerpt } }));
 +            }
 +        }
@@ -263,39 +243,37 @@
 +        if (leads.length) {
 +            const seen = new Set(leads.map(lead => lead.url));
 +            const results = [...leads, ...data.results.filter(hit => !seen.has(hit.url))].slice(0, args.num_results ?? 5);
-+            const assessment = { ...data.search_assessment, intent: "fresh", status: "relevant_leads",
-+                evidence_state: "candidate_leads", publisher_index: index.url, publisher_pages_verified: false,
-+                publication_date_verified: false };
-+            const detail = readUsed ? "The available read located leads. Their individual contents are unverified."
-+                : index.leadDetail ?? "These dates are from the publisher index. Open an original record before citing its facts.";
-+            return textToolResult(JSON.stringify({ ...data, results,
-+                search_assessment: readUsed ? markPublisherRead(assessment, "candidate_leads") : assessment,
-+                publisher_evidence: { state: "candidate_leads", publisher_url: index.url, detail } }));
++            return textToolResult(JSON.stringify({ ...data, results, search_assessment: {
++                ...data.search_assessment,
++                intent: "fresh",
++                status: "relevant_leads",
++                evidence_state: "candidate_leads",
++                publisher_index: index.url,
++                publisher_pages_verified: false,
++                publication_date_verified: false,
++            }, publisher_evidence: {
++                state: "candidate_leads",
++                publisher_url: index.url,
++                detail: "These dates are from the publisher index. Open an original record before citing its facts.",
++            } }));
 +        }
-+        const state = packet.state === "publisher_excerpt" ? "insufficient_evidence" : packet.state;
-+        return textToolResult(JSON.stringify({ ...data,
-+            search_assessment: readUsed ? markPublisherRead(data.search_assessment, state) : data.search_assessment,
-+            publisher_evidence: { state, publisher_url: index.url,
-+                detail: "The bounded index read did not provide a matching publisher record." } }));
++        return textToolResult(JSON.stringify({ ...data, publisher_evidence: {
++            state: packet.state === "publisher_excerpt" ? "insufficient_evidence" : packet.state,
++            publisher_url: index.url,
++            detail: "The bounded index read did not provide a matching publisher record.",
++        } }));
 +    }
-+    let publisherReadUsed = false;
-+    const publisher = await bundlePublisherEvidence(data, intent, remaining, async (url, allowDestination, readContents) => {
-+        publisherReadUsed = true;
-+        const readTime = Math.floor(deadline - performance.now());
++    const publisher = await bundlePublisherEvidence(data, intent, remaining, async (url, allowDestination) => {
 +        const read = await executeUrlRead(mcpServer, {
-+            url, responseFormat: "evidence", maxLength: readContents ? 10000 : 2400,
-+            ...(readContents ? {} : { evidenceQuery: (intent.site ? args.query.trim().replace(/^site:\S+\s*/iu, "") : args.query).slice(0, 360) }),
-+        }, signal, { allowDestination, timeout: Math.max(1, readTime) });
++            url, evidenceQuery: args.query.slice(0, 360), responseFormat: "evidence", maxLength: 2400,
++        }, signal, { allowDestination, timeout: remaining });
 +        return JSON.parse(read.content[0].text);
-+    }, englishCatalogue ? args.query : "");
-+    if (publisherReadUsed)
-+        data.search_assessment = markPublisherRead(data.search_assessment, publisher.state);
-+    if (publisher.leads?.length) return documentationLeads(data, publisher.leads, args.num_results ?? 5);
++    });
 +    return textToolResult(JSON.stringify({ ...data, publisher_evidence: publisher }));
  }
  async function executeSuggestions(mcpServer, args) {
      if (!isSearXNGSearchSuggestionsArgs(args))
-@@ -165,22 +259,47 @@
+@@ -165,22 +254,47 @@
          throw new Error("Invalid arguments for instance info");
      return textToolResult(await fetchInstanceInfo(mcpServer, args.includeEngines, args.includeDisabled, args.category, args.refresh));
  }
@@ -353,59 +331,6 @@
  }
  const TOOL_DEFINITIONS = {
      huggingface_catalog: {
-@@ -197,10 +323,52 @@
-         execute: executeUrlRead,
-     },
- };
-+// A single-task profile may reserve one read for a URL it actually observed.
-+// Interactive sessions retain direct reading and can span unrelated questions.
-+const groundedReads = process.env.OSWS_GROUNDED_READS === "1" ? {
-+    leads: new Set(),
-+    searches: 0,
-+    read: false,
-+    firstSearch: null,
-+    nextEngine: null,
-+} : null;
-+async function executeGroundedTool(mcpServer, name, definition, args, signal) {
-+    if (name === "web_url_read") {
-+        if (groundedReads.read || !groundedReads.leads.has(args.url))
-+            return errorToolResult("Read one exact URL returned by search. If the read was used, report the evidence gap.");
-+        groundedReads.read = true;
-+        return definition.execute(mcpServer, { ...args, responseFormat: "evidence" }, signal);
-+    }
-+    if (name !== "searxng_web_search")
-+        return definition.execute(mcpServer, args, signal);
-+    if (groundedReads.read || groundedReads.searches >= 2)
-+        return errorToolResult("Search allowance exhausted. Answer from the verified excerpt or report the evidence gap.");
-+    const first = groundedReads.searches === 0;
-+    if (!first && (!groundedReads.nextEngine || args.engines !== groundedReads.nextEngine))
-+        return errorToolResult("Use the next eligible engine returned by the first search, or use an existing lead.");
-+    if (first)
-+        groundedReads.firstSearch = { ...args, pageno: 1, pages: 1 };
-+    const search = first ? groundedReads.firstSearch : {
-+        ...groundedReads.firstSearch, engines: groundedReads.nextEngine, categories: undefined,
-+    };
-+    groundedReads.searches++;
-+    const result = await definition.execute(mcpServer, {
-+        ...search, response_format: "json", result_detail: "compact", include_evidence: false, num_results: 5,
-+    }, signal);
-+    if (!result.isError) {
-+        const data = JSON.parse(result.content[0].text);
-+        groundedReads.nextEngine = data.search_assessment?.next_engine ?? null;
-+        for (const {url} of data.results ?? [])
-+            groundedReads.leads.add(url);
-+    }
-+    return result;
-+}
- async function executeTool(mcpServer, name, args, signal) {
-     const definition = TOOL_DEFINITIONS[name];
-     if (!definition)
-         throw new ProtocolError(ProtocolErrorCode.InvalidParams, sanitizeDiagnosticText(`Unknown tool: ${name}`));
-+    if (groundedReads)
-+        return executeGroundedTool(mcpServer, name, definition, args, signal);
-     return definition.execute(mcpServer, args, signal);
- }
- function registerMcpTools(mcpServer, modern, callTool) {
 --- a/dist/types.js
 +++ b/dist/types.js
 @@ -10,6 +10,9 @@
@@ -457,26 +382,12 @@
                  description: "Question or terms to select evidence. Optionally provide a section to focus on; if that heading is absent, evidence is selected across the page. May also be used with maxLength.",
 --- a/dist/url-reader.js
 +++ b/dist/url-reader.js
-@@ -1,7 +1,8 @@
+@@ -1,3 +1,4 @@
  import { assertSafeOutput } from "./credential-output.js";
-+import { curlAdvisoryWindow, pauseProjectSource, reserveProjectSource, retryAfter } from "./engine-routing.mjs";
++import { pauseProjectSource, reserveProjectSource, retryAfter } from "./engine-routing.mjs";
  import { NodeHtmlMarkdown } from "node-html-markdown";
  import { parse } from "node-html-parser";
--import { selectEvidence } from "./evidence-select.mjs";
-+import { datedCurlAdvisoryExcerpt, labelledPublicationDate, selectEvidence } from "./evidence-select.mjs";
- import { fetch as undiciFetch } from "undici";
- import { createProxyAgent, createUrlReaderAgent, ProxyType } from "./proxy.js";
- import { logMessage } from "./logging.js";
-@@ -31,6 +32,7 @@
-     ["application/toml", (mediaType) => ({ kind: "text", mediaType, language: "toml" })],
-     ["application/x-toml", (mediaType) => ({ kind: "text", mediaType, language: "toml" })],
-     ["text/toml", (mediaType) => ({ kind: "text", mediaType, language: "toml" })],
-+    ["text/markdown", (mediaType) => ({ kind: "text", mediaType, language: "markdown" })],
- ]);
- const EXACT_BINARY_CONTENT_TYPES = new Set([
-     "application/octet-stream",
-@@ -63,13 +65,14 @@
- }
+@@ -64,10 +65,11 @@
  function extractSection(markdownContent, sectionHeading) {
      const lines = markdownContent.split('\n');
 -    const normalizedHeading = sectionHeading.toLowerCase();
@@ -490,9 +401,7 @@
 -        if (/^#{1,6}\s/.test(line) && line.toLowerCase().includes(normalizedHeading)) {
 +        if (/^#{1,6}\s/.test(line) && normalize(line).includes(normalizedHeading)) {
              startIndex = i;
-             currentLevel = (line.match(/^#+/) || [''])[0].length;
-             break;
-@@ -128,6 +131,8 @@
+@@ -128,6 +128,8 @@
  function applyPaginationOptions(markdownContent, options) {
      if (options.evidenceQuery) {
          const section = options.section && extractSection(markdownContent, options.section);
@@ -501,7 +410,7 @@
          if (!options.section || section)
              return selectEvidence(section || markdownContent, options.evidenceQuery, options.maxLength);
          const notice = "Requested section not found. These excerpts are from the whole page.\n\n";
-@@ -192,7 +197,7 @@
+@@ -192,7 +194,7 @@
          if (isUrlSecurityPolicyDnsError(error)) {
              throw createURLSecurityPolicyError(url);
          }
@@ -510,32 +419,11 @@
          return null;
      }
      finally {
-@@ -436,37 +441,132 @@
- function isRetryableReplayError(error, timedOut) {
-     return timedOut || ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT']
-         .includes(error?.cause?.code ?? error?.code);
-+}
+@@ -439,17 +441,39 @@
+ }
 +function gnuPublisher(url) {
 +    return url.hostname === "gnu.org" || url.hostname === "www.gnu.org";
 +}
-+export function publisherArticleRoute(url, options) {
-+    if (url.username || url.password || url.search || url.hash) return null;
-+    if (url.origin === "https://docs.github.com" && /^\/en\/(?:[a-z0-9_-]+\/)+[a-z0-9_-]+$/u.test(url.pathname)) {
-+        const address = new URL("/api/article/body", url.origin);
-+        address.searchParams.set("pathname", url.pathname);
-+        return {address, key: "github-docs-article", mediaType: "text/markdown"};
-+    }
-+    if (url.origin !== "https://docs.redhat.com" || options.readHeadings ||
-+        options.paragraphRange || options.startChar !== undefined) return null;
-+    const section = "About security context constraints";
-+    const topic = options.evidenceQuery?.trim().replace(/^site:docs\.redhat\.com\s+/iu, "");
-+    if (options.section ? options.section.toLowerCase() !== section.toLowerCase() :
-+        !/^(?:(?:what (?:are|is)|explain|define|describe)\s+)?(?:openshift\s+)?(?:security context constraints?|sccs?)(?:\s+in\s+openshift(?:\s+container platform)?)?\??$/iu.test(topic ?? "")) return null;
-+    const version = /^\/en\/documentation\/openshift_container_platform\/(\d{1,2}\.\d{1,2})\/html\/authentication_and_authorization\/managing-pod-security-policies\/?$/u.exec(url.pathname)?.[1];
-+    if (!version) return null;
-+    const address = new URL(`https://raw.githubusercontent.com/openshift/openshift-docs/enterprise-${version}/modules/security-context-constraints-about.adoc`);
-+    return {address, key: "openshift-docs-source", mediaType: "text/plain", section};
- }
 +export async function fetchBoundedPublicBytes(url, maxBytes, timeoutMs, signal) {
 +    assertUrlAllowed(new URL(url));
 +    const timeout = AbortSignal.timeout(timeoutMs);
@@ -551,50 +439,7 @@
 +        return { bytes: null, status: response.status, challenged, retry: response.headers.get("retry-after") };
 +    }
 +    const result = await readResponseBytesWithLimit(response, maxBytes);
-+    const mediaType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-+    return { bytes: result.exceeded ? null : result.bytes, status: response.status, challenged: false, mediaType };
-+}
-+async function readPublisherArticle(url, route, options, maxBytes, timeoutMs, signal) {
-+    const {address, key, mediaType, section} = route;
-+    const cacheKey = `${key}:${url.href}`;
-+    signal?.throwIfAborted();
-+    const cached = urlCache.get(cacheKey);
-+    if (cached) {
-+        assertSafeOutput(cached.markdownContent);
-+        return selectReadOutput(cached.markdownContent, options, cached.evidenceSource, true);
-+    }
-+    const unavailable = reserveProjectSource(key, timeoutMs);
-+    if (unavailable === "no project request budget") return null;
-+    if (unavailable) throw createContentError("Publisher source request budget is unavailable.", url.href);
-+    let response;
-+    try {
-+        response = await fetchBoundedPublicBytes(address.href, maxBytes, timeoutMs, signal);
-+    }
-+    catch {
-+        signal?.throwIfAborted();
-+        throw createContentError("The publisher's text source could not be read.", url.href);
-+    }
-+    if (response.challenged) pauseProjectSource(key, "CAPTCHA");
-+    else if (response.status === 401 || response.status === 403) pauseProjectSource(key, "access denied");
-+    else if (response.status === 429) pauseProjectSource(key, "throttled", retryAfter(response.retry));
-+    if (section && !response.challenged && (response.status === 404 || response.status === 410)) return null;
-+    if (response.status !== 200) options.evidence.http_status = response.status;
-+    if (response.status !== 200 || response.challenged || response.mediaType !== mediaType || !response.bytes)
-+        throw createContentError("The publisher did not return bounded text.", url.href);
-+    let markdown = new TextDecoder().decode(response.bytes);
-+    if (!markdown.trim() || markdown.includes("\0"))
-+        throw createContentError("The publisher returned empty or binary content.", url.href);
-+    if (section) {
-+        if (!markdown.split("\n").includes(`= ${section}`))
-+            throw createContentError("The publisher source did not contain the expected section.", url.href);
-+        markdown = markdown.replace(/^(={1,6}) (?=\S)/gmu, (_, heading) => "#".repeat(heading.length) + " ");
-+    }
-+    signal?.throwIfAborted();
-+    assertSafeOutput(markdown);
-+    const source = { publisher_url: url.href, retrieved_from: address.href, retrieved_at: new Date().toISOString(),
-+        ...(section && {publisher_section: section}) };
-+    urlCache.set(cacheKey, markdown, source);
-+    return selectReadOutput(markdown, options, source, false);
++    return { bytes: result.exceeded ? null : result.bytes, status: response.status, challenged: false };
 +}
  export async function fetchAndConvertToMarkdown(mcpServer, url, timeoutMs = 10000, paginationOptions = {}, signal) {
      const startTime = Date.now();
@@ -611,13 +456,13 @@
          throw createURLFormatError(url);
      }
      assertUrlAllowed(parsedUrl);
--    const browserSolverConfigs = resolveBrowserSolverConfigs(mcpServer);
 +    if (paginationOptions.allowDestination && !paginationOptions.allowDestination(parsedUrl))
 +        throw createURLSecurityPolicyError(parsedUrl.href);
+-    const browserSolverConfigs = resolveBrowserSolverConfigs(mcpServer);
 +    const browserSolverConfigs = gnuPublisher(parsedUrl) ? [] : resolveBrowserSolverConfigs(mcpServer);
      const configuredCacheKeys = browserSolverConfigs.length > 0
          ? browserSolverConfigs.map(({ provider }) => createBrowserSolverCacheKey(provider, url))
-         : [url];
+@@ -457,16 +478,21 @@
      for (const configuredCacheKey of configuredCacheKeys) {
          const cachedEntry = urlCache.get(configuredCacheKey);
          if (cachedEntry) {
@@ -636,20 +481,13 @@
          }
      }
      const maxContentLengthBytes = getMaxContentLengthBytes(mcpServer);
-+    const article = paginationOptions.evidence && publisherArticleRoute(parsedUrl, paginationOptions);
-+    if (article && (!paginationOptions.allowDestination || paginationOptions.allowDestination(article.address))) {
-+        const remaining = Math.max(1, timeoutMs - (Date.now() - startTime));
-+        const excerpt = await readPublisherArticle(parsedUrl, article, paginationOptions,
-+            maxContentLengthBytes, remaining, signal);
-+        if (excerpt !== null) return excerpt;
-+    }
      if (browserSolverConfigs.length > 0) {
 +        if (paginationOptions.allowDestination)
 +            throw createURLSecurityPolicyError(parsedUrl.href);
          const preflightProxyAgent = createProxyAgent(parsedUrl.toString(), ProxyType.URL_READER);
          const preflightDispatcher = preflightProxyAgent ?? createUrlReaderAgent();
          const preflightHeaders = {};
-@@ -586,16 +686,34 @@
+@@ -586,16 +616,34 @@
      let current = attempt.parsedUrl;
      try {
          for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
@@ -686,7 +524,7 @@
              current = next;
          }
          throw createContentError("Too many redirects while fetching URL.", attempt.url);
-@@ -619,6 +737,14 @@
+@@ -619,6 +649,14 @@
      throw failure;
  }
  async function assertSuccessfulResponse(attempt, response) {
@@ -701,9 +539,7 @@
      if (response.ok)
          return;
      if (attempt.options.browserSolverSolution && isRetryableSolverStatus(response.status, response.headers)) {
-@@ -695,20 +821,41 @@
-         throw createContentError(`Failed to read website content: ${error.message || "Unknown error reading content"}`, attempt.url);
-     }
+@@ -697,16 +735,33 @@
  }
 +function unwrapSingleCellLayouts(content) {
 +    let changed = false;
@@ -724,21 +560,13 @@
      assertSafeOutput(text);
      if (type.kind === "json")
          return renderJsonMarkdown(text, url);
--    if (type.kind === "text")
--        return renderFencedMarkdown(type.language, text);
--    try {
+     if (type.kind === "text")
+         return renderFencedMarkdown(type.language, text);
+     try {
 -        const root = parse(text);
--        const main = root.querySelector('main, [role="main"]') ?? root.querySelector("article");
--        if (!main)
-+    if (type.kind === "text") {
-+        const target = new URL(url);
-+        const githubMarkdown = type.mediaType === "text/plain" && target.origin === "https://raw.githubusercontent.com" &&
-+            /\.md$/iu.test(target.pathname);
-+        return renderFencedMarkdown(githubMarkdown ? "markdown" : type.language, text);
-+    }
-+    try {
 +        const root = parse(text, { lowerCaseTagName: true });
-+        const main = root.querySelector('main, [role="main"]') ?? root.querySelector("article");
+         const main = root.querySelector('main, [role="main"]') ?? root.querySelector("article");
+-        if (!main)
 +        const content = main ?? root;
 +        const unwrapped = unwrapSingleCellLayouts(content);
 +        if (!main && !unwrapped)
@@ -749,40 +577,31 @@
 -        return NodeHtmlMarkdown.translate(main.toString());
 +        return NodeHtmlMarkdown.translate(content.toString());
      }
-     catch {
-         throw createConversionError(url);
-@@ -724,6 +871,30 @@
+@@ -724,6 +779,23 @@
          throw createContentError("Website returned empty content.", attempt.url);
      return { kind: "markdown", text: convertText(read.text, type, attempt.url) };
  }
 +// Only a converted publisher body can produce an excerpt. Error messages travel
 +// through the ordinary reader path without evidence metadata.
 +function selectReadOutput(markdown, options, source, cached) {
-+    const curlWindow = options.evidence && options.evidenceQuery && !options.section &&
-+        !options.readHeadings && !options.paragraphRange && options.startChar === undefined &&
-+        source?.publisher_url === "https://curl.se/docs/security.html" && curlAdvisoryWindow(options.evidenceQuery);
-+    const focusedMarkdown = options.evidence && (options.evidenceQuery || options.section || options.readHeadings)
-+        ? /^(`{3,})markdown\n([\s\S]+)\n\1$/u.exec(markdown)?.[2] : undefined;
-+    const excerpt = curlWindow
-+        ? datedCurlAdvisoryExcerpt(markdown, curlWindow, options.maxLength)
-+        : applyPaginationOptions(focusedMarkdown ?? markdown, options);
++    const excerpt = applyPaginationOptions(markdown, options);
 +    if (!options.evidence || !source)
 +        return excerpt;
 +    const passage = options.evidence.requested_section_found === false ? excerpt.split('\n\n').slice(1).join('\n\n') : excerpt;
 +    const missing = !passage.trim() || /^(?:No matching complete|No useful terms|Section .* not found|No headings found)/u.test(passage);
-+    const date = labelledPublicationDate(passage);
++    const date = /^(?:issued|published|announced|posted|publication date|issue date|release date)(?: on)?(?:[ \t]*:[ \t]*(?:\r?\n[ \t]*){0,2}|[ \t]+)(\d{4}-\d{2}-\d{2}|[A-Za-z]{3,9}\.? \d{1,2}, \d{4})\b/imu.exec(passage.replaceAll('**', ''));
 +    Object.assign(options.evidence, source, {
 +        state: missing ? "insufficient_evidence" : "publisher_excerpt",
 +        cached,
-+        publication_date: date,
++        publication_date: date?.[1] ?? null,
 +        whole_document_reviewed: false,
 +    });
-+    return curlWindow && !excerpt ? "No complete dated advisory rows were retrieved within the requested limits." : excerpt;
++    return excerpt;
 +}
  async function completeConversion(attempt, converted) {
      if (converted.kind === "message")
          return converted.text;
-@@ -731,10 +902,11 @@
+@@ -731,10 +803,11 @@
          return await completeEmptyConversion(attempt);
      attempt.signal?.throwIfAborted();
      assertSafeOutput(converted.text);
@@ -797,7 +616,7 @@
      return result;
  }
  async function completeEmptyConversion(attempt) {
-@@ -745,7 +917,7 @@
+@@ -745,7 +818,7 @@
          clearTimeout(attempt.timeoutId);
          return await convertUrlAttempt(attempt.mcpServer, attempt.parsedUrl, remaining, attempt.paginationOptions, attempt.signal, { ...attempt.options, renderedResponse: null });
      }
@@ -806,7 +625,7 @@
      return createEmptyContentWarning(attempt.url);
  }
  function throwAttemptError(attempt, error) {
-@@ -755,9 +927,9 @@
+@@ -755,9 +828,9 @@
      if (error.name === "AbortError")
          throw createTimeoutError(attempt.timeoutMs, attempt.url);
      if (error.name === "MCPSearXNGError") {

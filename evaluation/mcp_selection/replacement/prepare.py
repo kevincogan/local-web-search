@@ -48,6 +48,11 @@ def prepare(destination, *, local_routing=False):
             subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
                             str(PROJECT_PROFILE / 'engine-routing.patch')], cwd=destination,
                            check=True, capture_output=True, timeout=8)
+        shutil.copyfile(PROJECT_PROFILE / 'read-outcome.js', destination / 'dist/read-outcome.js')
+        for options in (['--dry-run'], []):
+            subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
+                            str(PROJECT_PROFILE / 'installed-behavior.patch')], cwd=destination,
+                           check=True, capture_output=True, timeout=8)
         subprocess.run(['node', '--check', str(destination / 'dist/search.js')], check=True, timeout=8)
     cli = destination / 'dist/cli.js'
     subprocess.run(['node', '--check', str(destination / 'dist/index.js')], check=True, timeout=8)

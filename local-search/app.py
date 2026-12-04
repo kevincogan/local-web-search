@@ -25,8 +25,7 @@ NAME = SERVICE.get('name', 'osws-personal-search')
 IMAGE = 'ghcr.io/searxng/searxng@sha256:932f69dca010db9880bddebb2171f05d8e1a25d04a59149ff65409993d680024'
 HOST, PORT = '127.0.0.1', SERVICE.get('port', 8892)
 SETTINGS = LOCAL_SEARCH / 'searxng.yml'
-BINDS = {'/etc/searxng/settings.yml': SETTINGS,
-         '/usr/local/searxng/searx/engines/freeserp.py': LOCAL_SEARCH / 'freeserp.py'}
+BINDS = {'/etc/searxng/settings.yml': SETTINGS}
 MEMORY = 256 * 1024 * 1024
 # Do not include the container environment (which contains its server secret).
 INSPECT = ('{{.ImageDigest}}\n{{.State.Status}}\n{{json .NetworkSettings.Ports}}\n'
@@ -210,9 +209,8 @@ def show_status():
                     until, reason = dataset
             if policy['sources'].get(engine, {}).get('min_interval_ms', 0) is None:
                 eligibility = 'disabled in routing policy'
-            elif reason in ('CAPTCHA', 'access denied'):
-                eligibility = ('paused after CAPTCHA or bot verification; no automatic retry' if reason == 'CAPTCHA'
-                               else 'paused after access denial; no automatic retry')
+            elif reason in ('CAPTCHA', 'access denied') and until >= 9007199254740991:
+                eligibility = f'paused after {reason} with no scheduled retry'
             elif until > time() * 1000:
                 end = datetime.fromtimestamp(until / 1000).astimezone().isoformat(timespec='seconds')
                 eligibility = f'cooling down ({reason}) until {end}'

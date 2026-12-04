@@ -16,7 +16,7 @@ export const HF_CATALOG_TOOL = {
     description: 'List public models or datasets for a named Hugging Face organization or account, with Hub creation or update timestamps and direct links. Use this first when asked what an organization recently published. Results are an inventory slice, not a statement of official release dates or which family is latest.',
     annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: { type: 'object', properties: {
-        owner: { type: 'string', description: 'Public Hugging Face account handle', pattern: ACCOUNT.source, maxLength: 54 },
+        owner: { type: 'string', description: 'Public Hugging Face account handle, e.g. ibm-granite, not a URL', pattern: ACCOUNT.source, maxLength: 54 },
         kind: { type: 'string', enum: ['models', 'datasets'], default: 'models' },
         order: { type: 'string', enum: ['created', 'updated'], default: 'created', description: 'Newest Hub records or most recently updated records' },
         search: { type: 'string', minLength: 1, maxLength: 64, description: 'Optional literal name filter within the account' },

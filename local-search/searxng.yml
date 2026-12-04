@@ -30,10 +30,16 @@ engines:
     disabled: false
     enable_http3: false
   - name: freeserp
-    engine: freeserp
+    engine: json_engine
     shortcut: fsgo
     categories: [general]
     disabled: false
+    search_url: https://freeserp.ai/api.php?index=web&size=5&lang=en&q={query}
+    results_query: results
+    url_query: url
+    title_query: title
+    content_query: snippet
+    paging: false
     enable_http3: false
   - name: "github"
     categories: [repositories]
