@@ -364,7 +364,7 @@
 +            },
 +            include_evidence: {
 +                type: "boolean",
-+                description: "Return JSON search leads with one focused original documentation excerpt when available. Uses the same overall deadline. Omit for link-only requests.",
++                description: "Set true for structured evidence, local-documentation routing and exact technical records. Omit for ordinary link search; exact package, module or vulnerability queries may still return an authoritative record. Set false to disable structured retrieval. Explicit engines, categories, time ranges and refresh are never overridden.",
              },
              num_results: {
                  type: "number",

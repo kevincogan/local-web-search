@@ -2,7 +2,8 @@
   "preferred": [
     "duckduckgo",
     "yahoo",
-    "freeserp"
+    "freeserp",
+    "mwmbl"
   ],
   "sources": {
     "duckduckgo": {
@@ -13,6 +14,13 @@
     },
     "freeserp": {
       "min_interval_ms": 30000
+    },
+    "mwmbl": {
+      "min_interval_ms": null,
+      "min_interval_floor_ms": 1000,
+      "attempt_ms": 3000,
+      "monthly_limit": 1000,
+      "data_licence": "CC BY-NC-SA 4.0 (non-commercial)"
     }
   },
   "specialists": {
@@ -43,5 +51,8 @@
   },
   "attempt_ms": 3500,
   "throttle_ms": 86400000,
-  "adaptive": true
+  "adaptive": true,
+  "technical_lookup": false,
+  "local_docs": false,
+  "smart_routing": false
 }

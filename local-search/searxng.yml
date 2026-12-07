@@ -1,6 +1,6 @@
 use_default_settings:
   engines:
-    keep_only: ["duckduckgo", "yahoo", "freeserp", "github", "arxiv", "npm", "crates.io", "docker hub", "huggingface", "huggingface datasets", "mdn", "stackoverflow", "crossref", "pubmed"]
+    keep_only: ["duckduckgo", "yahoo", "freeserp", "mwmbl", "github", "arxiv", "npm", "crates.io", "docker hub", "huggingface", "huggingface datasets", "mdn", "stackoverflow", "crossref", "pubmed"]
 plugins: {}
 general:
   debug: false
@@ -41,6 +41,21 @@ engines:
     content_query: snippet
     paging: false
     enable_http3: false
+  # V2 optional fourth general source. Free anonymous tier: 1,000 requests per
+  # month at 1 request/second, no key. Disabled in routing.json by default;
+  # enable by setting its min_interval_ms (e.g. 5000) in that file.
+  - name: "mwmbl"
+    engine: json_engine
+    shortcut: mwm
+    categories: [general]
+    disabled: false
+    enable_http3: false
+    search_url: https://api.mwmbl.org/api/v2/search/?q={query}
+    results_query: results
+    url_query: url
+    title_query: title
+    content_query: content
+    paging: false
   - name: "github"
     categories: [repositories]
     disabled: false

@@ -45,6 +45,33 @@ ROUTING = (
     'and identify the missing ones instead of automatically reading the same page again.'
 )
 
+LOOKUP_GUIDANCE = (
+    'For an exact PyPI package version, Go module version, or CVE/GHSA identifier, call '
+    'searxng_web_search with include_evidence true and omit engines. The bundled path returns '
+    'an authoritative_record directly, without a general provider search. Answer from that '
+    'record and keep its source provenance. If the record is missing, unavailable or does not '
+    'answer the question, say so and then use an ordinary search or read a publisher page. '
+    'Do not guess a version, tag or advisory detail from a search snippet. An OSV affected '
+    'range does not prove that an installed dependency is vulnerable; compare the installed '
+    'version with the range before asserting a vulnerability.'
+)
+
+SMART_GUIDANCE = (
+    'When smart routing is enabled, an ordinary searxng_web_search with include_evidence may '
+    'return local_docs or an authoritative_record. Use that evidence and its source metadata. '
+    'The routing field states which source was chosen and why; if it reports a fallback, the '
+    'specialised source did not have sufficient or current evidence. Explicit engines, '
+    'categories, products and versions are never overridden.'
+)
+
+DOCS_GUIDANCE = (
+    'For a Python, Go or FastAPI documentation question, use docs_search with the product '
+    'and, when the user names a version, that exact version. Local passages include their '
+    'source_url, version and licence. If docs_search reports version_not_indexed, '
+    'no_local_evidence or index_unavailable, fall back to searxng_web_search and say what '
+    'could not be verified locally. Never present another version as the requested version.'
+)
+
 ADAPTIVE_GUIDANCE = (
     'For an exact link request, return the matching authoritative link and finish. '
     'When the user supplies a URL to read, start with that exact address as written, even if it is an index. '
@@ -87,6 +114,12 @@ def route_guidance():
     policy = search_policy()
     routes = ', '.join(f'{category}: {engine}' for category, engine in policy['specialists'].items())
     extra = '\n' + ADAPTIVE_GUIDANCE if policy.get('adaptive') else ''
+    if policy.get('technical_lookup'):
+        extra += '\n' + LOOKUP_GUIDANCE
+    if policy.get('local_docs'):
+        extra += '\n' + DOCS_GUIDANCE
+    if policy.get('smart_routing'):
+        extra += '\n' + SMART_GUIDANCE
     disabled = ', '.join(name for name in policy['preferred'] if policy['sources'][name]['min_interval_ms'] is None)
     if disabled:
         extra += f'\nThe stock engine catalogue lists installed adapters. Sources without an active request budget include {disabled}.'
@@ -100,8 +133,17 @@ def command(claude, config, *, routing=''):
             '--mcp-config', str(config), '--append-system-prompt', guidance]
 
 
+def mwmbl_enabled(policy):
+    return bool(policy and policy.get('sources', {}).get('mwmbl', {}).get('min_interval_ms') is not None)
+
+
 def servers(cli, base=ENDPOINT, *, policy=None, state=STATE):
     node = which('node')
+    if mwmbl_enabled(policy):
+        # Mwmbl's allowance is tied to the IP, not the profile. Force every
+        # enabled profile onto the installation's single state file so separate
+        # profiles cannot multiply requests against the same allowance.
+        state = STATE
     if not node or not cli.is_file():
         raise RuntimeError('The pinned mcp-searxng build and Node.js must be available locally')
     return {'searxng': {'command': '/usr/bin/env', 'args': [
@@ -114,6 +156,13 @@ def servers(cli, base=ENDPOINT, *, policy=None, state=STATE):
         'URL_READ_MAX_CONTENT_LENGTH_BYTES=2000000', 'FETCH_TIMEOUT_MS=5000',
         *([f'OSWS_SEARCH_POLICY={json.dumps(policy, separators=(",", ":"))}',
            f'OSWS_SEARCH_STATE={state}'] if policy is not None else []),
+        *(['OSWS_TECHNICAL_LOOKUP=1',
+           f'OSWS_EVIDENCE_CACHE={LOCAL_SEARCH / ".evidence-cache.sqlite3"}']
+          if policy and policy.get('technical_lookup') is True else []),
+        *(['OSWS_LOCAL_DOCS=1', f'OSWS_DOCS_INDEX={LOCAL_SEARCH / "docs-index.sqlite3"}']
+          if policy and policy.get('local_docs') is True else []),
+        *([f'OSWS_SHARED_STATE={STATE}'] if mwmbl_enabled(policy) else []),
+        *(['OSWS_SMART_ROUTING=1'] if policy and policy.get('smart_routing') is True else []),
         'NODE_OPTIONS=--use-system-ca', node, str(cli)]}}
 
 

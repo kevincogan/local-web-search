@@ -53,6 +53,23 @@ def prepare(destination, *, local_routing=False):
             subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
                             str(PROJECT_PROFILE / 'installed-behavior.patch')], cwd=destination,
                            check=True, capture_output=True, timeout=8)
+        # Phase 2: exact technical records are fetched by the bundled search path.
+        shutil.copyfile(PROJECT_PROFILE / 'technical-lookup.mjs', destination / 'dist/technical-lookup.mjs')
+        for options in (['--dry-run'], []):
+            subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
+                            str(PROJECT_PROFILE / 'technical-lookup.patch')], cwd=destination,
+                           check=True, capture_output=True, timeout=8)
+        # Phase 3: local documentation is an optional read-only SQLite index.
+        shutil.copyfile(PROJECT_PROFILE / 'docs-index.mjs', destination / 'dist/docs-index.mjs')
+        for options in (['--dry-run'], []):
+            subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
+                            str(PROJECT_PROFILE / 'docs-index.patch')], cwd=destination,
+                           check=True, capture_output=True, timeout=8)
+        # Phase 4: deterministic multi-source routing in the bundled search path.
+        for options in (['--dry-run'], []):
+            subprocess.run(['patch', '-s', '-F', '0', '-p1', *options, '-i',
+                            str(PROJECT_PROFILE / 'smart-routing.patch')], cwd=destination,
+                           check=True, capture_output=True, timeout=8)
         subprocess.run(['node', '--check', str(destination / 'dist/search.js')], check=True, timeout=8)
     cli = destination / 'dist/cli.js'
     subprocess.run(['node', '--check', str(destination / 'dist/index.js')], check=True, timeout=8)

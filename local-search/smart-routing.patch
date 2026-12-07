@@ -1,0 +1,138 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -4,7 +4,7 @@
+ import { WEB_SEARCH_TOOL, SUGGESTIONS_TOOL, INSTANCE_INFO_TOOL, READ_URL_TOOL, LITE_WEB_SEARCH_TOOL, LITE_SUGGESTIONS_TOOL, LITE_INSTANCE_INFO_TOOL, LITE_READ_URL_TOOL, isSearXNGWebSearchArgs, isSearXNGSearchSuggestionsArgs, isSearXNGInstanceInfoArgs, } from "./types.js";
+ import { logMessage, markModernServer, runWithModernLog, setLogLevel } from "./logging.js";
+ import { getSearchTimeoutMs, performWebSearch } from "./search.js";
+-import { classifySearch } from "./engine-routing.mjs";
++import { classifySearch, planRoute } from "./engine-routing.mjs";
+ import { advisoryIndex, bundlePublisherEvidence, datedAdvisoryLeads, exactTechnicalRecord, httpxDocsLeads, pythonInventoryLead } from "./evidence-bundle.mjs";
+ import { HF_CATALOG_TOOL, validCatalogArgs, readHuggingFaceCatalog } from "./huggingface-catalog.mjs";
+ import { readTechnicalRecord } from "./technical-lookup.mjs";
+@@ -173,18 +173,44 @@
+ async function executeWebSearch(mcpServer, args, signal) {
+     if (!isSearXNGWebSearchArgs(args))
+         throw new Error("Invalid arguments for web search");
+-    const bundled = args.include_evidence === true;
++    const evidenceExplicit = args.include_evidence === true;
++    const evidenceDisabled = args.include_evidence === false;
++    // An omitted evidence flag keeps ordinary link search, but an exact
++    // technical identifier may still use the qualified structured record.
++    // Explicit false, explicit engines/categories, freshness and a text
++    // response format always preserve the caller's intent.
++    const autoTechnical = args.include_evidence === undefined && !evidenceDisabled &&
++        !args.engines && (!args.categories || args.categories === "general") &&
++        !args.time_range && !args.refresh && (args.min_score ?? 0) <= 1 &&
++        (args.pageno ?? 1) === 1 && (args.pages ?? 1) === 1 &&
++        (!args.response_format || args.response_format === "json") &&
++        (!args.language || /^all$|^en(?:-|$)/iu.test(args.language));
++    const bundled = evidenceExplicit;
++    const routeEligible = bundled || autoTechnical;
+     const deadline = bundled ? performance.now() + getSearchTimeoutMs(mcpServer) : 0;
+-    const intent = bundled ? classifySearch(args.query) : null;
+-    const allowCatalogue = bundled && !args.engines && (!args.categories || args.categories === "general") &&
++    const intent = routeEligible ? classifySearch(args.query) : null;
++    const explicitSelection = Boolean(args.engines || (args.categories && args.categories !== "general") || args.time_range || args.refresh);
++    const smartRoute = routeEligible ? planRoute(args.query, {
++        includeEvidence: true,
++        explicit: explicitSelection,
++    }) : null;
++    const allowCatalogue = routeEligible && !args.engines && (!args.categories || args.categories === "general") &&
+         !args.time_range && !args.refresh && (args.min_score ?? 0) <= 1 && (args.pageno ?? 1) === 1 && (args.pages ?? 1) === 1;
+-    const englishCatalogue = allowCatalogue && (!args.language || /^all$|^en(?:-|$)/iu.test(args.language));
+-    const direct = allowCatalogue && exactTechnicalRecord(args.query, intent);
++    const englishCatalogue = bundled && allowCatalogue && (!args.language || /^all$|^en(?:-|$)/iu.test(args.language));
++    const directCandidate = allowCatalogue ? exactTechnicalRecord(args.query, intent) : undefined;
++    const direct = directCandidate?.kind ? (smartRoute?.route === "technical" ? directCandidate : undefined)
++        : (bundled ? directCandidate : undefined);
+     let directFailure;
+     if (direct) {
+         if (direct.kind) {
+             const record = await readTechnicalRecord({ kind: direct.kind, id: direct.id, version: direct.version }, { signal });
+             if (record.outcome === "ok") {
++                const routing = smartRoute?.route === "technical" ? {
++                    mode: bundled ? smartRoute.mode : "auto", chosen: "technical-record",
++                    reason: bundled ? smartRoute.reason : "exact technical identifier; include_evidence omitted",
++                    ...(smartRoute.technical_intent ? { technical_intent: smartRoute.technical_intent } : {}),
++                    source: record.source, id: record.id, requested_version: record.requested_version ?? null,
++                } : undefined;
+                 return textToolResult(JSON.stringify({
+                     query: args.query,
+                     results: [],
+@@ -198,6 +224,7 @@
+                             source: direct.source, url: direct.url },
+                     },
+                     authoritative_record: record,
++                    ...(routing ? { routing } : {}),
+                 }));
+             }
+             directFailure = record;
+@@ -213,7 +240,33 @@
+                 return textToolResult(JSON.stringify({ results, engine_attempts: [], publisher_evidence: packet }));
+             }
+             directFailure = packet;
++        }
++    }
++    let localFailure = null;
++    if (bundled && smartRoute?.route === "local-docs") {
++        const local = await readLocalDocs({ query: args.query, product: smartRoute.product,
++            version: smartRoute.version, limit: args.num_results ?? 5 });
++        if (local.outcome === "ok" && !local.stale) {
++            return textToolResult(JSON.stringify({
++                query: args.query,
++                results: [],
++                engine_attempts: [],
++                routing: { mode: "smart", chosen: "local-docs", reason: smartRoute.reason,
++                    product: smartRoute.product, version: local.resolved_version,
++                    version_state: local.version_state, stale: false },
++                search_assessment: {
++                    intent: "documentation",
++                    status: "local_documentation",
++                    evidence_state: "local_passage",
++                    publisher_pages_verified: false,
++                },
++                local_docs: local.docs,
++                local_collection: { product: local.product, version: local.resolved_version,
++                    built_at: local.built_at, available_versions: local.available_versions },
++            }));
+         }
++        localFailure = { outcome: local.outcome, stale: Boolean(local.stale),
++            detail: local.detail ?? null, resolved_version: local.resolved_version ?? null };
+     }
+     if (englishCatalogue && !directFailure) {
+         const leads = await httpxDocsLeads(args.query, intent, Math.floor(deadline - performance.now()), signal);
+@@ -221,9 +274,32 @@
+             return documentationLeads({ results: [], engine_attempts: [], search_assessment: { intent: intent.category } }, leads, args.num_results ?? 5);
+     }
+     const result = await performWebSearch(mcpServer, args.query, args.pageno, args.time_range, args.language, args.safesearch === undefined ? undefined : Number(args.safesearch), args.min_score, args.num_results, args.categories, args.engines, bundled ? "json" : args.response_format, args.result_detail, args.pages, args.refresh, deadline);
+-    if (!bundled)
+-        return textToolResult(result);
++    if (!bundled) {
++        if (!autoTechnical || !directFailure) return textToolResult(result);
++        try {
++            const data = JSON.parse(result);
++            return textToolResult(JSON.stringify({ ...data, routing: {
++                mode: "auto", chosen: "general", reason: "technical record unavailable",
++                fallback_from: "technical-record",
++                technical_outcome: directFailure.outcome ?? directFailure.state ?? null,
++            } }));
++        } catch {
++            return textToolResult(result);
++        }
++    }
+     const data = JSON.parse(result);
++    if (smartRoute?.mode === "smart") {
++        data.routing = { mode: "smart", chosen: "general",
++            reason: localFailure ? "local documentation insufficient" : smartRoute.reason,
++            ...(smartRoute.technical_intent ? { technical_intent: smartRoute.technical_intent } : {}),
++            ...(localFailure ? { fallback_from: "local-docs", local_outcome: localFailure.outcome,
++                local_stale: localFailure.stale, local_detail: localFailure.detail } : {}),
++            ...(smartRoute.route === "technical" && directFailure ? { fallback_from: "technical-record",
++                technical_outcome: directFailure.outcome ?? directFailure.state ?? null } : {}),
++            ...(smartRoute.product ? { product: smartRoute.product } : {}),
++            ...(smartRoute.version ? { requested_version: smartRoute.version } : {}),
++        };
++    }
+     if (directFailure) {
+         return textToolResult(JSON.stringify({ ...data, direct_record: directFailure,
+             publisher_evidence: data.results.length ? { state: "candidate_leads", detail: "Search leads need an original record read." } : directFailure }));

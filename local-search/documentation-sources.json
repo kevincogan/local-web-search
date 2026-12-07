@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "generated": "2026-12-04",
+  "note": "Pinned DevDocs documentation packages. DevDocs is MPL-2.0 software; each collection keeps its source licence and attribution. Packages are downloaded and indexed only by the manual build script, never at application startup.",
+  "collections": [
+    {
+      "product": "python",
+      "name": "Python",
+      "version": "3.13",
+      "release": "3.13.8",
+      "slug": "python~3.13",
+      "archive": "https://downloads.devdocs.io/python~3.13.tar.gz",
+      "sha256": "2c465e329204dd57ea58e27e94995558e028a6a7e408592225c66d2e1967d6b9",
+      "licence": "PSF-2.0",
+      "licence_url": "https://docs.python.org/3.13/license.html",
+      "attribution": "© 2001 Python Software Foundation. Licensed under the PSF License.",
+      "home": "https://docs.python.org/3.13/",
+      "root_url": "https://docs.python.org/3.13/",
+      "url_template": "https://docs.python.org/3.13/{path}.html",
+      "devdocs_url": "https://devdocs.io/python~3.13/"
+    },
+    {
+      "product": "python",
+      "name": "Python",
+      "version": "3.12",
+      "release": "3.12.9",
+      "slug": "python~3.12",
+      "archive": "https://downloads.devdocs.io/python~3.12.tar.gz",
+      "sha256": "da4972f0db975e8d81e08ce6148ef7e92253dd2102d8dbfe124a3516a14872d4",
+      "licence": "PSF-2.0",
+      "licence_url": "https://docs.python.org/3.12/license.html",
+      "attribution": "© 2001 Python Software Foundation. Licensed under the PSF License.",
+      "home": "https://docs.python.org/3.12/",
+      "root_url": "https://docs.python.org/3.12/",
+      "url_template": "https://docs.python.org/3.12/{path}.html",
+      "devdocs_url": "https://devdocs.io/python~3.12/"
+    },
+    {
+      "product": "go",
+      "name": "Go",
+      "version": "1.27",
+      "release": "1.27.4",
+      "slug": "go",
+      "archive": "https://downloads.devdocs.io/go.tar.gz",
+      "sha256": "843b26df2a1505804ad97b6b5662a759a8fb7aab20157bf5c025f085c2f40f75",
+      "licence": "CC-BY-3.0",
+      "licence_url": "https://creativecommons.org/licenses/by/3.0/",
+      "attribution": "© Google, Inc. Documentation licensed under CC BY 3.0, as attributed by DevDocs.",
+      "home": "https://go.dev/doc/",
+      "root_url": "https://go.dev/doc/",
+      "url_template": "https://pkg.go.dev/{path}",
+      "devdocs_url": "https://devdocs.io/go/"
+    },
+    {
+      "product": "fastapi",
+      "name": "FastAPI",
+      "version": "0.165.0",
+      "release": "0.165.0",
+      "slug": "fastapi",
+      "archive": "https://downloads.devdocs.io/fastapi.tar.gz",
+      "sha256": "e45c1c118010c229f6c328a1fb2a046da2a5ca10935f4f1170e27c3fb66b28f9",
+      "licence": "MIT",
+      "licence_url": "https://github.com/fastapi/fastapi/blob/master/LICENSE",
+      "attribution": "© 2018 Sebastián Ramírez. Licensed under the MIT License.",
+      "home": "https://fastapi.tiangolo.com/",
+      "root_url": "https://fastapi.tiangolo.com/",
+      "url_template": "https://fastapi.tiangolo.com/{path}/",
+      "devdocs_url": "https://devdocs.io/fastapi/"
+    }
+  ]
+}

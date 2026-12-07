@@ -22,9 +22,17 @@ const CAPTCHA_RETRY_MS = Number(process.env.OSWS_CAPTCHA_RETRY_MS ?? 21600000) |
 //    window instead, bounded by the shared search deadline. The per-engine
 //    reservation policy itself is unchanged — this only times submission.
 const WAIT_FOR_ENGINE_MS = Number(process.env.OSWS_WAIT_FOR_ENGINE_MS ?? 0) || 0;
+// Phase 2: exact technical identifiers can be answered by a single
+// authoritative JSON record. Off unless the generated profile enables it.
+const TECHNICAL_LOOKUP = process.env.OSWS_TECHNICAL_LOOKUP === '1' ||
+    String(process.env.OSWS_TECHNICAL_LOOKUP).toLowerCase() === 'true';
+const SMART_ROUTING = process.env.OSWS_SMART_ROUTING === '1' ||
+    String(process.env.OSWS_SMART_ROUTING).toLowerCase() === 'true';
 const PUBLISHER_INTERVALS = {'python-docs-inventory': 30000, 'redhat-security-data': 30000,
-    'httpx-docs-index': 30000, 'gnu-license-reader': 30000};
-let reserveSource, readSource, pauseSource;
+    'httpx-docs-index': 30000, 'gnu-license-reader': 30000,
+    // Phase 2 authoritative lookup pacing (one exact record per query).
+    pypi: 3000, 'go-module': 3000, osv: 3000};
+let reserveSource, readSource, pauseSource, reserveUsage, releaseUsage;
 let readPerformance, recordPerformance, readFailures, recordFailure, clearFailures;
 if (policy) {
     const { preferred, sources, specialists, attempt_ms, throttle_ms } = policy;
@@ -35,19 +43,29 @@ if (policy) {
             !Object.values(specialists).includes(name) || !Number.isSafeInteger(interval) || interval < 100)) {
         throw new Error('Invalid project specialist search policy');
     }
-    if (preferred.length > 3 || new Set(names).size !== names.length ||
+    // V2: a fourth general provider may be configured but not enabled by default.
+    if (preferred.length > 4 || new Set(names).size !== names.length ||
         names.some(name => !/^[a-z0-9_-]+(?:[. ][a-z0-9_-]+)*$/u.test(name)) ||
         Object.keys(sources).length !== preferred.length || preferred.some(name => {
             if (!Object.hasOwn(sources, name)) return true;
-            const {min_interval_ms: interval, attempt_ms: attempt} = sources[name] ?? {};
+            const {min_interval_ms: interval, attempt_ms: attempt, monthly_limit: limit,
+                min_interval_floor_ms: floor} = sources[name] ?? {};
             return (interval !== null && (!Number.isSafeInteger(interval) || interval < 100))
-                || (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 100 || attempt > 6000));
+                || (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 100 || attempt > 6000))
+                || (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0))
+                || (floor !== undefined && (!Number.isSafeInteger(floor) || floor < 100))
+                || (interval !== null && Number.isSafeInteger(floor) && interval < floor);
         }) || !Number.isInteger(attempt_ms) || attempt_ms < 100 || attempt_ms > 6000 ||
         !Number.isSafeInteger(throttle_ms) || throttle_ms < attempt_ms) {
         throw new Error('Invalid project search policy');
     }
     const stateFile = process.env.OSWS_SEARCH_STATE;
     if (!stateFile) throw new Error('A project search state file is required');
+    // A monthly-capped provider must use the installation's shared state. A
+    // separate state file would multiply the same upstream IP allowance.
+    const sharedState = process.env.OSWS_SHARED_STATE;
+    if (policy.sources?.mwmbl && policy.sources.mwmbl.min_interval_ms !== null && (!sharedState || stateFile !== sharedState))
+        throw new Error('Mwmbl requires the shared installation state file');
     const previousMask = process.umask(0o077);
     let db;
     try {
@@ -59,6 +77,24 @@ if (policy) {
         CREATE TABLE IF NOT EXISTS source_state (
             engine TEXT PRIMARY KEY, until_ms INTEGER NOT NULL, status TEXT NOT NULL
         )`);
+    // Providers with a documented monthly free allowance are counted per UTC
+    // month and stop before the allowance is exhausted. The counter persists in
+    // the same local state file as pacing, so restarts cannot reset it.
+    db.exec(`CREATE TABLE IF NOT EXISTS source_usage (
+        engine TEXT NOT NULL, month TEXT NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY (engine, month)
+    )`);
+    // Recover a malformed counter without allowing it to block a provider
+    // forever: numeric text is preserved, unparseable or negative counts reset
+    // to zero, and rows with an impossible month key are removed.
+    db.exec(`UPDATE source_usage SET count = CAST(count AS INTEGER)
+            WHERE typeof(count) <> 'integer';
+        UPDATE source_usage SET count = 0 WHERE count < 0;
+        DELETE FROM source_usage
+            WHERE month NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'`);
+    reserveUsage = db.prepare(`INSERT INTO source_usage VALUES (?, ?, 1)
+        ON CONFLICT(engine, month) DO UPDATE SET count = count + 1 WHERE count < ?`);
+    releaseUsage = db.prepare('UPDATE source_usage SET count = count - 1 WHERE engine = ? AND month = ?');
     // An expired hard pause (CAPTCHA/access denied) must allow a single probe;
     // otherwise the finite CAPTCHA_RETRY_MS recovery below is unreachable and
     // the engine stays paused forever. Active pauses still block because
@@ -121,6 +157,212 @@ function freshnessWindow(query, now) {
     return [now - 30 * DAY, now];
 }
 
+const CVE_ID = /^CVE-\d{4}-\d{4,}$/iu;
+const GHSA_ID = /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/u;
+const PYPI_VERSION = /^[0-9][0-9A-Za-z.!+_-]{0,63}$/u;
+const GO_VERSION = /^v?[0-9][0-9A-Za-z.+-]{0,63}$/u;
+const PYPI_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/u;
+const GO_MODULE = /^[a-z0-9][a-z0-9._~-]*(?:\.[a-z0-9._~-]+)+(?:\/[A-Za-z0-9._~-]+)+$/u;
+const goEscape = module => module.split('/')
+    .map(segment => segment.replace(/[A-Z]/gu, letter => '!' + letter.toLowerCase()))
+    .join('/');
+
+// Deterministic exact-identifier routing. Each result is a fixed, public JSON
+// endpoint fetched by the bundled technical-record path; no new tool or client.
+const trimPunctuation = value => value.replace(/[.,;:!?)\]]+$/u, '');
+const PYPI_NAME_STOP = new Set(['version', 'release', 'package', 'latest', 'current', 'newest']);
+const PYPI_CONTEXT = /\b(?:pypi(?:\.org)?|python\s+package|requires[-_ ]?python)\b/iu;
+
+function pypiRecord(name, version) {
+    name = trimPunctuation(name ?? '');
+    version = trimPunctuation(version ?? '');
+    if (!PYPI_NAME.test(name) || PYPI_NAME_STOP.has(name.toLowerCase())) return null;
+    if (version && !PYPI_VERSION.test(version)) return null;
+    return {
+        kind: 'pypi', id: name, ...(version ? {version} : {}), source: 'PyPI',
+        url: version
+            ? `https://pypi.org/pypi/${encodeURIComponent(name)}/${encodeURIComponent(version)}/json`
+            : `https://pypi.org/pypi/${encodeURIComponent(name)}/json`,
+    };
+}
+
+function pypiLookup(query) {
+    if (!PYPI_CONTEXT.test(query)) return null;
+    const specific = [
+        /\b(?:pypi(?:\.org)?|python)\s+(?:package\s+)?([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+(?:version\s+|v|@)?([0-9][0-9A-Za-z.!+_-]{0,63})(?![0-9A-Za-z.!+_-])/iu,
+        /\b([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+(?:version\s+|v|@)?([0-9][0-9A-Za-z.!+_-]{0,63})\s+(?:on\s+)?(?:pypi(?:\.org)?|python\s+package)\b/iu,
+        /\b(?:version|v)\s*([0-9][0-9A-Za-z.!+_-]{0,63})\s+of\s+(?:the\s+)?(?:pypi|python)\s+package\s+([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![A-Za-z0-9_/-])/iu,
+        /\b([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+(?:version\s+|v|@)\s*([0-9][0-9A-Za-z.!+_-]{0,63})(?![0-9A-Za-z.!+_-])/iu,
+        /\b([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s*==\s*([0-9][0-9A-Za-z.!+_-]{0,63})(?![0-9A-Za-z.!+_-])/iu,
+        /\b([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+([0-9][0-9A-Za-z.!+_-]{0,63})\s+requires[-_ ]?python\b/iu,
+    ];
+    for (const [index, pattern] of specific.entries()) {
+        const match = pattern.exec(query);
+        if (!match) continue;
+        const name = index === 2 ? match[2] : match[1];
+        const version = index === 2 ? match[1] : match[2];
+        const record = pypiRecord(name, version);
+        if (record) return record;
+    }
+    const latest = [
+        /\b(?:latest|current|newest)\s+(?:version|release)\s+of\s+(?:the\s+)?(?:pypi|python)\s+package\s+([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![A-Za-z0-9_/-])/iu,
+        /\b(?:latest|current|newest)\s+(?:pypi|python)\s+package\s+([A-Za-z0-9][A-Za-z0-9._-]{0,99})(?![A-Za-z0-9_/-])/iu,
+        /\b(?:pypi|python)\s+package\s+([A-Za-z0-9][A-Za-z0-9._-]{0,99})\s+(?:latest|current|newest)\b/iu,
+    ];
+    for (const pattern of latest) {
+        const match = pattern.exec(query);
+        const record = match && pypiRecord(match[1]);
+        if (record) return record;
+    }
+    return null;
+}
+
+function validModulePath(module) {
+    const segments = module.split('/');
+    return GO_MODULE.test(module) &&
+        segments.every(segment => segment && segment !== '.' && segment !== '..');
+}
+
+function findModulePath(query) {
+    for (const match of query.matchAll(/\b([a-z0-9][a-z0-9._~-]*(?:\.[a-z0-9._~-]+)+\/[A-Za-z0-9._~\/-]+)\b/giu)) {
+        const module = trimPunctuation(match[1]);
+        if (validModulePath(module)) return module;
+    }
+    return null;
+}
+
+function goLatestRecord(module) {
+    if (!validModulePath(module)) return null;
+    return {kind: 'go-module', id: module, source: 'Go module proxy',
+        url: `https://proxy.golang.org/${goEscape(module)}/@latest`};
+}
+
+function goVersionRecord(module, rawVersion) {
+    const version = GO_VERSION.test(rawVersion ?? '')
+        ? (rawVersion.startsWith('v') ? rawVersion : 'v' + rawVersion) : '';
+    if (!version || !validModulePath(module)) return null;
+    return {kind: 'go-module', id: module, version, source: 'Go module proxy',
+        url: `https://proxy.golang.org/${goEscape(module)}/@v/${encodeURIComponent(version)}.info`};
+}
+
+function goLookup(query) {
+    let match = /\b(?:go\s+)?module\s+([A-Za-z0-9][A-Za-z0-9._~/-]+)\s+(?:version|v)\s*(v?[0-9][0-9A-Za-z.+-]{0,63})(?![0-9A-Za-z.+-])/iu.exec(query);
+    if (match) return goVersionRecord(trimPunctuation(match[1]), trimPunctuation(match[2]));
+    match = /\b(?:version|v)\s*(v?[0-9][0-9A-Za-z.+-]{0,63})\s+of\s+(?:the\s+)?(?:go\s+)?module\s+([A-Za-z0-9][A-Za-z0-9._~/-]+)(?![A-Za-z0-9._~/-])/iu.exec(query);
+    if (match) return goVersionRecord(trimPunctuation(match[2]), trimPunctuation(match[1]));
+    const module = findModulePath(query);
+    if (!module) return null;
+    match = /\b(?:@|version\s+|v)(v?[0-9][0-9A-Za-z.+-]{0,63})(?![0-9A-Za-z.+-])/iu.exec(query);
+    if (match) {
+        const record = goVersionRecord(module, trimPunctuation(match[1]));
+        if (record) return record;
+    }
+    // A module path plus a latest/release cue is enough for the @latest record.
+    // "Release notes" alone is not, so require a version word with release.
+    const latestCue = /\b(?:latest|current|newest)\b|@latest\b/iu.test(query);
+    const releaseCue = /\b(?:version|release|releases|tag)\b/iu.test(query);
+    if (latestCue || (releaseCue && /\brelease(?:s)?\b/iu.test(query) && /\bversion\b/iu.test(query)))
+        return goLatestRecord(module);
+    return null;
+}
+
+export function technicalLookup(query) {
+    if (!TECHNICAL_LOOKUP) return null;
+    const cve = /\b(CVE-\d{4}-\d{4,})\b/iu.exec(query);
+    if (cve && CVE_ID.test(cve[1])) {
+        const id = cve[1].toUpperCase();
+        return {kind: 'osv', id, source: 'OSV', url: `https://api.osv.dev/v1/vulns/${id}`};
+    }
+    const ghsa = /\b(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b/iu.exec(query);
+    if (ghsa) {
+        const id = 'GHSA-' + ghsa[1].slice(5).toLowerCase();
+        if (GHSA_ID.test(id))
+            return {kind: 'osv', id, source: 'OSV', url: `https://api.osv.dev/v1/vulns/${id}`};
+    }
+    const pypi = pypiLookup(query);
+    if (pypi) return pypi;
+    return goLookup(query);
+}
+
+// A structured record answers an exact lookup, but some vulnerability questions
+// need broader research. Keep this classification shared by the route planner
+// and the bundled direct-record path so one cannot bypass the other.
+const VULN_INSTALLED = /\b(?:installed|is my|am i|my (?:system|project|app|application|environment)|does (?:it|this|cve|the vulnerability)\s+affect|affect my)\b|\b(?:is|are)\s+(?:[A-Za-z0-9._-]+\s+){0,3}v?[0-9]+(?:\.[0-9A-Za-z]+)+\s+vulnerable\b/iu;
+const VULN_RESEARCH = /\b(?:mitigation|mitigate|mitigating|workaround|workarounds|remediat(?:e|ion)|fix|fixed|patch|patched|upgrade|recommend(?:ation|ed)?|explain|why|how\s+(?:do|to|can)|impact|compatibility|assess(?:ment)?|exploit(?:ed|able)?|in the wild|actively exploited|detection)\b/iu;
+
+export function classifyTechnicalIntent(query, lookup = technicalLookup(query)) {
+    if (!lookup) return null;
+    if (lookup.kind !== 'osv')
+        return {kind: 'exact-record', requiresResearch: false, reason: 'exact technical identifier'};
+    if (VULN_INSTALLED.test(query))
+        return {kind: 'installed-assessment', requiresResearch: true,
+            reason: 'installed-version assessment requires comparison'};
+    if (VULN_RESEARCH.test(query))
+        return {kind: 'vulnerability-research', requiresResearch: true,
+            reason: 'mixed-intent vulnerability research'};
+    return {kind: 'advisory-lookup', requiresResearch: false,
+        reason: 'exact vulnerability advisory'};
+}
+
+
+const FRESH_ROUTE = /\b(?:latest|current|newest|today|this (?:week|month)|release|releases|news|changelog|roadmap)\b/iu;
+const MIXED_ROUTE = /\b(?:vs|versus|compare|comparison|differences?|migration)\b/iu;
+const DOC_ROUTE = /\b(?:docs?|documentation|reference|api|how\s+(?:do|i|to|can)|usage|use|example|configure|configuration|argument|option|function|method|class|module|package|parameter)\b/iu;
+const CODE_ROUTE = /[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_]|\b[A-Z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*\b|`[^`]+`/u;
+const PY_ROUTE = /\bpython(?:\s*3\.\d+)?\b/iu;
+const FA_ROUTE = /\bfastapi\b/iu;
+const PY_TERMS = /\b(?:asyncio|pathlib|venv|sys\.|str\.|dict\.|list\.|tuple\.|dataclass|typing)\b/iu;
+const FA_TERMS = /\b(?:Depends|APIRouter|CORSMiddleware|HTTPException|FileResponse|RequestValidationError|HTTPBearer)\b/u;
+const GO_TERMS = /\b(?:errors\.Is|slices\.|sync\.|context\.|http\.|strings\.|os\.|pkg\.go\.dev|goroutine)\b|\bgo\s+module\b/iu;
+
+export function documentationIntent(query) {
+    if (FRESH_ROUTE.test(query) || MIXED_ROUTE.test(query)) return null;
+    let product = null;
+    let version;
+    if (FA_ROUTE.test(query) || FA_TERMS.test(query)) {
+        product = 'fastapi';
+        const match = /\bfastapi\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)/iu.exec(query);
+        if (match) version = match[1];
+    } else if (PY_ROUTE.test(query) || PY_TERMS.test(query)) {
+        product = 'python';
+        const match = /\bpython\s*3\.(\d{1,2})\b/iu.exec(query);
+        if (match) version = `3.${match[1]}`;
+    } else if (GO_TERMS.test(query) || /\bgolang\b/iu.test(query) || /\bgo\s*1\.\d+\b/iu.test(query)) {
+        product = 'go';
+        const match = /\bgo\s*1\.(\d+)\b/iu.exec(query);
+        if (match) version = `1.${match[1]}`;
+    }
+    if (!product) return null;
+    if (!DOC_ROUTE.test(query) && !CODE_ROUTE.test(query)) return null;
+    return {product, version, reason: 'documentation intent'};
+}
+
+export function planRoute(query, {includeEvidence = false, explicit = false,
+    smartRouting = SMART_ROUTING, localDocsEnabled = process.env.OSWS_LOCAL_DOCS === '1'} = {}) {
+    // An explicit engine/category/time-range selection always wins, matching
+    // the existing search handler (which disables the bundled direct path).
+    if (explicit) return {route: 'general', mode: smartRouting ? 'smart' : 'off',
+        reason: 'explicit caller selection'};
+    // Exact technical records are an existing V2 capability and remain active
+    // even when experimental smart routing is off. The same classification
+    // decides whether the direct-record path may answer and end the search.
+    if (includeEvidence) {
+        const lookup = technicalLookup(query);
+        const technical = classifyTechnicalIntent(query, lookup);
+        if (lookup && technical && !(smartRouting && technical.requiresResearch))
+            return {route: 'technical', mode: smartRouting ? 'smart' : 'existing',
+                lookup, reason: technical.reason, technical_intent: technical.kind};
+        if (lookup && technical && smartRouting && technical.requiresResearch)
+            return {route: 'general', mode: 'smart', reason: technical.reason,
+                lookup, technical_intent: technical.kind};
+    }
+    if (!smartRouting) return {route: 'general', mode: 'off', reason: 'smart routing disabled'};
+    const docs = documentationIntent(query);
+    if (docs && localDocsEnabled) return {route: 'local-docs', mode: 'smart', ...docs};
+    return {route: 'general', mode: 'smart',
+        reason: docs ? 'local documentation disabled' : 'no specialized route'};
+}
+
 export function classifySearch(query) {
     const site = requestedSite(query);
     const publisher = PUBLISHERS.find(([pattern]) => pattern.test(query));
@@ -144,7 +386,7 @@ export function classifySearch(query) {
         : /\b(?:documentation|manual|reference|docs)\b/iu.test(query) ? 'documentation'
         : !originalTerms.length ? 'ambiguous' : 'general';
     return {category, site, publisher, advisory, specialist, rewritten, specialistQuery: rewritten || mdnScope,
-        quoted, originalTerms,
+        quoted, originalTerms, lookup: technicalLookup(query),
         dateWindow: fresh ? freshnessWindow(query, Date.now()) : null};
 }
 
@@ -301,6 +543,11 @@ export function pacingDecision(now, untilMs, remainingBudgetMs) {
     return {action: 'skip', wait_ms: wait, reason: 'pacing exceeds deadline'};
 }
 
+// The provider's free allowance resets on a calendar month. The app uses UTC
+// consistently; the provider's exact reset timezone is not published, so the
+// local counter may reset up to 24 hours before or after the upstream reset.
+export const usageMonth = now => new Date(now).toISOString().slice(0, 7);
+
 export function reserveProjectSource(engine, timeout) {
     const interval = policy?.sources[engine]?.min_interval_ms ?? policy?.specialist_intervals_ms?.[engine] ?? PUBLISHER_INTERVALS[engine];
     if (!policy || !Number.isSafeInteger(interval)) return 'no project request budget';
@@ -311,7 +558,14 @@ export function reserveProjectSource(engine, timeout) {
         if (prior && prior.until_ms > now)
             return prior.status === 'request budget' ? 'request budget cooling down' : `paused: ${prior.status}`;
     }
+    // A provider's documented monthly free allowance is enforced before the
+    // dispatch. A failed pacing reservation releases the counted request.
+    const limit = policy.sources?.[engine]?.monthly_limit;
+    const month = usageMonth(now);
+    if (Number.isSafeInteger(limit) && !reserveUsage.run(key, month, limit).changes)
+        return 'monthly quota exhausted';
     if (reserveSource.run(key, now + Math.max(timeout, interval), now).changes) return null;
+    if (Number.isSafeInteger(limit)) releaseUsage.run(key, month);
     const status = readSource.get(key)?.status ?? 'request budget';
     return status === 'request budget' ? 'request budget cooling down' : `paused: ${status}`;
 }
@@ -440,23 +694,32 @@ const queryRelaxEnabled = () => {
     return value === '1' || String(value).toLowerCase() === 'true';
 };
 const TECHNICAL_PHRASE = /(?:\d+\.\d+|CVE-\d|@[\w.-]+\/[\w.-]+|::|\(\)|\b[A-Z]{2,}\b|[/_=]|\d)/u;
+const EXPLICIT_CONSTRAINT = /\b(?:site|filetype|inurl|intitle):/iu;
+const INSTITUTION_PHRASE = /\b(?:academy|agency|archive|association|bank|church|college|committee|conference|corporation|council|court|department|foundation|forum|gallery|galleries|government|hospital|institute|institution|library|ministry|mosque|museum|organisation|organization|parliament|party|school|society|studies|temple|union)\b/iu;
+const DESCRIPTIVE_MARKER = /\b(?:a|an|the|and|or|of|to|in|on|at|for|from|with|by|as|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+(?:st|nd|rd|th))\b/iu;
+const LEADING_TITLE_WORD = /^(?:a|an|the|of|in|on|at|for|from|with|by|to|and|or|university)\b/iu;
+const TITLE_MARKER = /\b(?:and|the|for)\b/iu;
+const SHORT_OF_TITLE = /^\S+\s+of\s+\S+$/iu;
+const PHRASE_SHAPE = /[\p{Lu}\p{Lt}]|[^\x00-\x7F]|[^\p{L}\p{N}\s]/u;
+
+// Keep quoted phrases unless they are clearly descriptive. Ambiguous names,
+// titles, institutions, constraints and technical tokens stay quoted.
+function relaxablePhrase(phrase) {
+    const text = phrase.trim();
+    if (text.split(/\s+/u).length < 2) return false;
+    if (TECHNICAL_PHRASE.test(text) || EXPLICIT_CONSTRAINT.test(text) ||
+        INSTITUTION_PHRASE.test(text) || LEADING_TITLE_WORD.test(text) ||
+        TITLE_MARKER.test(text) || SHORT_OF_TITLE.test(text) ||
+        PHRASE_SHAPE.test(text)) return false;
+    return DESCRIPTIVE_MARKER.test(text);
+}
 
 export function relaxQuery(query) {
     if (!queryRelaxEnabled()) return null;
     const phrases = [...query.matchAll(/"([^"]{2,120})"/gu)];
     if (phrases.length === 0) return null;
-    const natural = phrases.filter(([, phrase]) => {
-        if (TECHNICAL_PHRASE.test(phrase)) return false;
-        return phrase.trim().split(/\s+/u).length >= 2;
-    });
+    const natural = phrases.filter(([, phrase]) => relaxablePhrase(phrase));
     if (natural.length === 0) return null;
-    // Single quoted phrase: keep it when short or name-like (proper nouns);
-    // relax only clearly descriptive lowercase phrases.
-    if (phrases.length < 2) {
-        const phrase = natural[0][1];
-        const nameLike = phrase.split(/\s+/u).every(word => /^[A-Z]/u.test(word));
-        if (nameLike || phrase.trim().split(/\s+/u).length < 3) return null;
-    }
     let relaxed = query;
     for (const [full] of natural) relaxed = relaxed.replace(full, full.slice(1, -1));
     relaxed = relaxed.replace(/\s+/gu, ' ').trim();
@@ -496,7 +759,9 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
     const rescore = intent && (intent.publisher || site || intent.rewritten || intent.quoted.length);
     if (engines.length === 0) throw new MCPSearXNGError('No general search source has an active request budget in this profile.');
     const state = { candidates: new Map(), enough: false, relevantResponses: 0,
-        attempted: [], failures: [], pacing: [], cleanEmpty: false, last: { results: [] } };
+        attempted: [], failures: [], pacing: [], cleanEmpty: false,
+        literalEmpty: false, sawResults: false, providerProblems: false,
+        last: { results: [] } };
     const runPass = async (searchQuery, passIntent, deadline) => {
         for (const engine of engines) {
             const remaining = Math.floor(deadline - performance.now());
@@ -530,9 +795,14 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
             }
             try {
                 const data = await send(engine, timeout, passIntent?.specialist === engine && passIntent.specialistQuery || searchQuery);
-                const hits = data.results.filter(hit => usable(hit, minScore, site));
-                const problems = (data.unresponsive_engines ?? []).filter(item =>
-                    Array.isArray(item) && item[0] === engine && typeof item[1] === 'string');
+                const rawHits = data.results;
+                const hits = rawHits.filter(hit => usable(hit, minScore, site));
+                const allProblems = (data.unresponsive_engines ?? []).filter(item =>
+                    Array.isArray(item) && typeof item[1] === 'string');
+                const problems = allProblems.filter(item => item[0] === engine);
+                state.providerProblems ||= allProblems.length > 0;
+                state.sawResults ||= rawHits.length > 0 ||
+                    Boolean(queryRelaxEnabled() && !site && hasInfobox?.(data));
                 const stops = problems.map(([, reason]) => stoppedBy(reason));
                 const stop = stops.find(reason => reason === 'CAPTCHA' || reason === 'access denied') ||
                     stops.find(reason => reason === 'throttled');
@@ -562,6 +832,7 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
                     state.relevantResponses += Number(ranked.some(item => item.relevant));
                     state.attempted.push([engine, useful ? 'relevant leads' : hits.length ? 'insufficient evidence' : problems.length ? 'unavailable' : 'empty']);
                     state.cleanEmpty ||= !problems.length;
+                    state.literalEmpty ||= !problems.length && rawHits.length === 0;
                     if (state.enough || state.relevantResponses >= 2) break;
                     continue;
                 }
@@ -572,6 +843,7 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
                     break;
                 }
                 state.cleanEmpty ||= problems.length === 0;
+                state.literalEmpty ||= problems.length === 0 && rawHits.length === 0;
             } catch (error) {
                 // Do not echo remote bodies, query strings or URLs into tool output.
                 const reason = /abort|timeout|timed out/iu.test(error?.message ?? '') ? 'timeout' : 'search request failed';
@@ -582,20 +854,20 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
             }
         }
     };
-    await runPass(query, intent, performance.now() + budgetMs);
-    // One bounded relaxed retry, only for a genuine clean empty (no provider
-    // problems) on an over-quoted query. Shares the provider pacing policy;
-    // the relaxed pass gets a small fixed slice so it is not starved by the
-    // first pass's deadline.
+    const deadline = performance.now() + budgetMs;
+    await runPass(query, intent, deadline);
+    // One bounded relaxed retry, only for a literal zero-result response with
+    // no provider problems. It uses the original shared deadline, never a
+    // fresh timeout budget.
     let relaxedQuery = null;
-    if (intent && state.candidates.size === 0 && state.failures.length === 0
-        && state.cleanEmpty && !state.enough) {
-        relaxedQuery = relaxQuery(query);
-        if (relaxedQuery) {
-            const relaxedIntent = classifySearch(relaxedQuery);
-            const slice = Math.min(policy.attempt_ms ?? 3500, 3500);
-            await runPass(relaxedQuery, relaxedIntent,
-                performance.now() + Math.max(1200, slice));
+    const remaining = deadline - performance.now();
+    if (remaining >= 100 && intent && state.candidates.size === 0 && state.failures.length === 0
+        && !state.providerProblems && !state.sawResults && state.literalEmpty && !state.enough) {
+        const candidate = relaxQuery(query);
+        if (candidate && deadline - performance.now() >= 100) {
+            const relaxedIntent = classifySearch(candidate);
+            await runPass(candidate, relaxedIntent, deadline);
+            relaxedQuery = candidate;
         }
     }
     const { candidates, enough, failures, attempted, cleanEmpty } = state;

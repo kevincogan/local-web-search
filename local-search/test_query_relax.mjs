@@ -48,6 +48,24 @@ test('technical identifiers keep their quotes', () => {
         '"1.2.3" kicked out of university');
 });
 
+test('multi-word proper names and exact titles are preserved', () => {
+    assert.equal(router.relaxQuery('"Marie Claire Harp" "dos hermanos"'), null);
+    assert.equal(router.relaxQuery('"Professional Studies" "scholarship"'), null);
+    assert.equal(router.relaxQuery('"Gotham Week Project Forum" "Tribeca"'), null);
+    assert.equal(router.relaxQuery('"bell hooks" author'), null);
+    assert.equal(router.relaxQuery('"são paulo" population'), null);
+    assert.equal(router.relaxQuery('"the great gatsby" author'), null);
+});
+
+test('protected phrases stay quoted while descriptive phrases relax', () => {
+    assert.equal(router.relaxQuery('"Marie Claire Harp" "kicked out of university"'),
+        '"Marie Claire Harp" kicked out of university');
+    assert.equal(router.relaxQuery('"site:docs.python.org" "kicked out of university"'),
+        '"site:docs.python.org" kicked out of university');
+    assert.equal(router.relaxQuery('"CVE-2026-1234" "third year"'),
+        '"CVE-2026-1234" third year');
+});
+
 test('queries without quotes are not relaxed', () => {
     assert.equal(router.relaxQuery('plain query no quotes'), null);
     assert.equal(router.relaxQuery(''), null);

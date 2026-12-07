@@ -28,3 +28,7 @@ node_modules/
 /local-search/.build-budgeted-rollback-*/
 /local-search/.parked-build.*/
 /local-search/.specialists-rollout/
+/local-search/.docs-cache/
+/local-search/docs-index.sqlite3*
+/local-search/.docs-index-*
+/local-search/.evidence-cache.sqlite3*

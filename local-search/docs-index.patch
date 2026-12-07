@@ -1,0 +1,31 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -8,6 +8,7 @@
+ import { advisoryIndex, bundlePublisherEvidence, datedAdvisoryLeads, exactTechnicalRecord, httpxDocsLeads, pythonInventoryLead } from "./evidence-bundle.mjs";
+ import { HF_CATALOG_TOOL, validCatalogArgs, readHuggingFaceCatalog } from "./huggingface-catalog.mjs";
+ import { readTechnicalRecord } from "./technical-lookup.mjs";
++import { DOCS_SEARCH_TOOL, validDocsArgs, readLocalDocs } from "./docs-index.mjs";
+ import { performSearchSuggestions } from "./suggestions.js";
+ import { checkStartupCapabilities, fetchInstanceInfo } from "./instance-info.js";
+ import { fetchAndConvertToMarkdown } from "./url-reader.js";
+@@ -345,6 +346,11 @@
+         validate: validCatalogArgs,
+         invalidArguments: "Invalid public Hugging Face catalogue arguments",
+         execute: async (_server, args, signal) => textToolResult(JSON.stringify(await readHuggingFaceCatalog(args, signal))),
++    },
++    docs_search: {
++        validate: validDocsArgs,
++        invalidArguments: "Invalid local documentation arguments",
++        execute: async (_server, args) => textToolResult(JSON.stringify(await readLocalDocs(args))),
+     },
+     searxng_web_search: {
+         validate: isSearXNGWebSearchArgs,
+@@ -401,6 +407,8 @@
+         } },
+     });
+     registerTool(HF_CATALOG_TOOL);
++    if (process.env.OSWS_LOCAL_DOCS === "1")
++        registerTool(DOCS_SEARCH_TOOL);
+     registerTool(useLiteTools ? LITE_SUGGESTIONS_TOOL : SUGGESTIONS_TOOL);
+     registerTool(useLiteTools ? LITE_INSTANCE_INFO_TOOL : INSTANCE_INFO_TOOL);
+     registerTool(useLiteTools ? LITE_READ_URL_TOOL : READ_URL_TOOL);

@@ -1,0 +1,59 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -7,6 +7,7 @@
+ import { classifySearch } from "./engine-routing.mjs";
+ import { advisoryIndex, bundlePublisherEvidence, datedAdvisoryLeads, exactTechnicalRecord, httpxDocsLeads, pythonInventoryLead } from "./evidence-bundle.mjs";
+ import { HF_CATALOG_TOOL, validCatalogArgs, readHuggingFaceCatalog } from "./huggingface-catalog.mjs";
++import { readTechnicalRecord } from "./technical-lookup.mjs";
+ import { performSearchSuggestions } from "./suggestions.js";
+ import { checkStartupCapabilities, fetchInstanceInfo } from "./instance-info.js";
+ import { fetchAndConvertToMarkdown } from "./url-reader.js";
+@@ -180,17 +181,38 @@
+     const direct = allowCatalogue && exactTechnicalRecord(args.query, intent);
+     let directFailure;
+     if (direct) {
+-        const read = await executeUrlRead(mcpServer, { url: direct.url, evidenceQuery: args.query.slice(0, 360),
+-            responseFormat: "evidence", maxLength: 2400 }, signal, {
+-            allowDestination: url => url.href === direct.url,
+-            timeout: Math.max(1, Math.min(2500, Math.floor(deadline - performance.now()))),
+-        });
+-        const packet = JSON.parse(read.content[0].text);
+-        if (packet.state === "publisher_excerpt") {
+-            const results = [{ ...direct, score: 1, engines: [], content: "" }];
+-            return textToolResult(JSON.stringify({ results, engine_attempts: [], publisher_evidence: packet }));
++        if (direct.kind) {
++            const record = await readTechnicalRecord({ kind: direct.kind, id: direct.id, version: direct.version }, { signal });
++            if (record.outcome === "ok") {
++                return textToolResult(JSON.stringify({
++                    query: args.query,
++                    results: [],
++                    engine_attempts: [],
++                    search_assessment: {
++                        intent: "authoritative-lookup",
++                        status: "authoritative_lookup_record",
++                        evidence_state: "authoritative_record",
++                        publisher_pages_verified: true,
++                        authoritative_lookup: { kind: direct.kind, id: direct.id,
++                            source: direct.source, url: direct.url },
++                    },
++                    authoritative_record: record,
++                }));
++            }
++            directFailure = record;
++        } else {
++            const read = await executeUrlRead(mcpServer, { url: direct.url, evidenceQuery: args.query.slice(0, 360),
++                responseFormat: "evidence", maxLength: 2400 }, signal, {
++                allowDestination: url => url.href === direct.url,
++                timeout: Math.max(1, Math.min(2500, Math.floor(deadline - performance.now()))),
++            });
++            const packet = JSON.parse(read.content[0].text);
++            if (packet.state === "publisher_excerpt") {
++                const results = [{ ...direct, score: 1, engines: [], content: "" }];
++                return textToolResult(JSON.stringify({ results, engine_attempts: [], publisher_evidence: packet }));
++            }
++            directFailure = packet;
+         }
+-        directFailure = packet;
+     }
+     if (englishCatalogue && !directFailure) {
+         const leads = await httpxDocsLeads(args.query, intent, Math.floor(deadline - performance.now()), signal);

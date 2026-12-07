@@ -4,6 +4,26 @@ Gives Claude Code public repository, package, documentation, and paper search th
 
 The best-tested workflows are finding the official link to a known GitHub repository or arXiv paper. Give Claude the repository owner and name or the exact paper title.
 
+## V2 release status and configurations
+
+The default configuration provides general search, webpage reading, specialist search and
+provider pacing. The enhanced configuration adds experimental routes for public package, module,
+advisory and versioned documentation lookups. Its accuracy and cost depend on whether the model
+selects these routes and whether the source has the requested record.
+
+| | A — Compatibility (default) | B — Enhanced technical |
+|---|---|---|
+| `technical_lookup` | false | true |
+| `local_docs` | false | true |
+| `smart_routing` | false | true |
+| technical cache | off | on |
+| `docs_search` | not exposed | exposed |
+| general search/reader | on | on |
+| Mwmbl | off | off |
+
+To enable the enhanced configuration, edit `local-search/routing.json` and run
+`./web-search setup --rebuild`. Build the local docs index first if you enable `local_docs`.
+
 **Broad search and recent-news discovery are experimental.** A provider can return a useful page with a weak title or snippet that the router filters out. If you know the publisher URL, give it to Claude directly. The verified-evidence command below can return a checked quotation or report that it could not verify the claim.
 
 ## First run
@@ -69,6 +89,16 @@ The reader fetches the public page at the supplied URL, including for GitHub Doc
 - **Internet standards:** Search for a named standard or give its exact RFC number. Open the original RFC to verify the answer.
 - **Research:** arXiv, Crossref by title or author, and PubMed. An exact DOI can be read directly from Crossref. Cite the original record and treat search snippets as leads.
 - **General search:** The default tie-break is DuckDuckGo → Yahoo → FreeSerp. The adaptive router can adjust the order based on the query and observed usefulness. Each installation tracks its own 30-second intervals and saved provider pauses.
+- **Exact technical records (default off):** with `"technical_lookup": true` in `local-search/routing.json` and a rebuilt profile, an exact PyPI package version, Go module version, or CVE/GHSA query can return a compact record from PyPI, `proxy.golang.org` or OSV instead of spending a general-provider request. Setting `include_evidence: true` is supported; omitting it may also use the record when the request has no explicit engines, categories, time range or refresh. The record is returned in `authoritative_record` with its `source_url`. This is experimental and disabled by default.
+- **Smart routing (default off):** with `"smart_routing": true`, an ordinary `searxng_web_search` that sets `include_evidence` can transparently return an authoritative technical record or a local documentation passage, with a `routing` object naming the chosen source and any fallback. Explicit engines, categories, time ranges and refresh requests are never overridden. If specialised evidence is missing, stale or from the wrong version, the search falls back to the general chain. This is experimental and disabled by default.
+- **Technical-record cache:** repeated exact technical records are stored in a bounded local SQLite cache (`local-search/.evidence-cache.sqlite3`) with source-appropriate freshness: PyPI records 1 hour (specific and latest), Go-specific `@v` records 30 days, Go `@latest` 1 hour, and OSV 6 hours. Cache hits avoid an external request and report their stored/expiry time; failures are never cached.
+- **Local documentation (default off):** with `"local_docs": true` in `local-search/routing.json` and a rebuilt profile, the `docs_search` tool searches a local SQLite FTS5 index of Python 3.13/3.12 (PSF-2.0), Go 1.27 (CC-BY-3.0) and FastAPI 0.165.0 (MIT). It returns passages with their source URL, version and licence, and reports when a version is not indexed or the answer is absent; fall back to web search in those cases. Build the index manually with `python3 local-search/build-docs-index.py --download` (about 56 MB; never downloaded at startup). The index stores only the selected permissively licensed collections; see `local-search/documentation-sources.json`.
+- **Optional fourth source:** Mwmbl is installed but disabled in `local-search/routing.json` (`min_interval_ms: null`). It is an independent, non-profit index with a free anonymous allowance of 1,000 requests per month at 1 request per second, with no key or payment details. To enable it, set its `min_interval_ms` to at least `1000` (for example `5000`) and rerun `./web-search setup --rebuild`. The router keeps a local monthly counter and stops using Mwmbl at the cap before dispatching; the provider's own allowance is tied to this machine's IP. Mwmbl result data is published under CC BY-NC-SA 4.0, so keep this installation non-commercial: do not enable Mwmbl for commercial or professional use without permission from Mwmbl. The free API allowance and the result-data licence are separate; the free API does not grant commercial rights to the data.
+
+Use public package and module names for technical lookups. The app sends these identifiers to
+public registries, including the Go module proxy, independently of your local Go configuration.
+Use an ordinary Claude Code session to work with structured records or indexed passages.
+Verified-evidence mode checks quotations from fetched publisher pages.
 
 An installation behind a shared office or VPN address can still encounter upstream limits even when its own pacing permits a request. A configured engine can be paused or unavailable. See `./web-search status` for saved eligibility and verify important findings against the publisher.
 
@@ -82,11 +112,25 @@ If a prerequisite is missing, install it and rerun setup. If port 8894 is occupi
 
 ## Offline tests
 
-After setup, run the routing, reader and catalogue tests from the checkout. They use fixtures and do not call search providers or a model.
+After setup, run the routing, reader, cache, technical-record and catalogue tests from the checkout. They use fixtures and do not call search providers or a model.
 
 ```sh
 node --test local-search/test_*.mjs
+python3 -I local-search/test_docs_ingest.py
 ```
+
+To check a clean build in a temporary directory, run:
+
+```sh
+BASE=$(mktemp -d)/build
+python3 -B evaluation/mcp_selection/replacement/prepare.py "$BASE" --local-routing
+```
+
+## V2 routing limitations
+
+A query that asks when a CVE was fixed can be routed to general research. A broad Python question
+can be routed to local documentation. For an exact lookup, give the identifier, product and
+version where applicable. Choose an explicit search engine to bypass smart routing.
 
 ## Third-party software
 

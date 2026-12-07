@@ -88,3 +88,27 @@ test('a non-quoted clean-empty performs no retry', async () => {
     await router.searchInOrder(['tester'], 6000, undefined, 'plain empty query', send, undefined, true);
     assert.equal(sent.length, 1);
 });
+
+test('non-empty irrelevant results do not trigger relaxation', async () => {
+    process.env.OSWS_QUERY_RELAX = '1';
+    const sent = [];
+    const send = async (_engine, _timeout, query) => {
+        sent.push(query);
+        return {results: [{title: 'unrelated page', url: 'https://example.com/unrelated',
+            content: 'completely unrelated text'}], unresponsive_engines: []};
+    };
+    const out = await router.searchInOrder(['tester'], 6000, undefined, QUOTED, send, undefined, true);
+    assert.equal(sent.length, 1);
+    assert.equal(out.data.search_assessment.relaxed_query, undefined);
+});
+
+test('a partial provider failure does not trigger relaxation', async () => {
+    process.env.OSWS_QUERY_RELAX = '1';
+    const sent = [];
+    const send = async (_engine, _timeout, query) => {
+        sent.push(query);
+        return {results: [], unresponsive_engines: [['other-engine', 'timeout']]};
+    };
+    await router.searchInOrder(['tester'], 6000, undefined, QUOTED, send, undefined, true);
+    assert.equal(sent.length, 1);
+});

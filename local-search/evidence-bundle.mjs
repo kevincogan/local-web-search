@@ -190,8 +190,15 @@ async function kernelAdvisories(url, from, to, remaining, signal) {
 }
 
 export function exactTechnicalRecord(query, intent) {
-    if (intent.category === 'fresh' || /(^|\s)!|\b(?:inurl|intitle|filetype):/iu.test(query) ||
+    if (/(^|\s)!|\b(?:inurl|intitle|filetype):/iu.test(query) ||
         (!intent.site && /\bsite:/iu.test(query))) return undefined;
+    if (intent.lookup && !intent.site)
+        return {url: intent.lookup.url,
+            title: `${intent.lookup.source}: ${intent.lookup.id}${intent.lookup.version ? ' ' + intent.lookup.version : ''}`,
+            kind: intent.lookup.kind, id: intent.lookup.id,
+            ...(intent.lookup.version ? {version: intent.lookup.version} : {}),
+            source: intent.lookup.source};
+    if (intent.category === 'fresh') return undefined;
     const identifiers = new Set(Array.from(query.matchAll(/\b(RFC|PEP)[\s-]+(\d{1,5})(?!\d)/giu),
         ([, kind, number]) => `${kind.toUpperCase()} ${Number(number)}`));
     if (!/\b(?:compare|versus|vs|differences?|compatib\w*)\b/iu.test(query))

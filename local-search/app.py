@@ -1,7 +1,7 @@
 """Start the pinned loopback service and open the dedicated Claude Code profile."""
 import argparse
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -30,8 +30,7 @@ MEMORY = 256 * 1024 * 1024
 # Do not include the container environment (which contains its server secret).
 INSPECT = ('{{.ImageDigest}}\n{{.State.Status}}\n{{json .NetworkSettings.Ports}}\n'
            '{{json .Mounts}}\n{{.HostConfig.Memory}}\n{{.HostConfig.NanoCpus}}')
-SESSION_TOOLS = ','.join(f'mcp__searxng__{tool}' for tool in
-                         ('searxng_web_search', 'web_url_read', 'searxng_instance_info', 'huggingface_catalog'))
+SESSION_TOOLS = ('searxng_web_search', 'web_url_read', 'searxng_instance_info', 'huggingface_catalog')
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -179,6 +178,20 @@ def saved_source_state():
             'SELECT engine, until_ms, status FROM source_state')}
 
 
+def saved_usage(engine):
+    """Requests counted against an optional monthly free allowance this UTC month."""
+    if not STATE.is_file():
+        return 0
+    month = datetime.now(timezone.utc).strftime('%Y-%m')
+    try:
+        with closing(sqlite3.connect(STATE.as_uri() + '?mode=ro', uri=True, timeout=0.25)) as db:
+            row = db.execute('SELECT count FROM source_usage WHERE engine = ? AND month = ?',
+                             (engine, month)).fetchone()
+        return row[0] if row else 0
+    except sqlite3.Error:
+        return 0
+
+
 def show_status():
     state = inspect_service()
     listening = state == 'running' and ready()
@@ -194,6 +207,8 @@ def show_status():
     policy = search_policy()
     order = ' → '.join(policy['preferred'])
     print(f'General: adaptive (default tie-break {order})' if policy.get('adaptive') else f'General: {order}')
+    print(f'Exact technical records: {"enabled" if policy.get("technical_lookup") else "disabled"}')
+    print(f'Local documentation: {"enabled" if policy.get("local_docs") else "disabled"}')
     try:
         rows = saved_source_state()
     except sqlite3.Error:
@@ -216,6 +231,12 @@ def show_status():
                 eligibility = f'cooling down ({reason}) until {end}'
             else:
                 eligibility = 'eligible under saved limits' if until else 'no saved pause or dispatch'
+            limit = policy['sources'].get(engine, {}).get('monthly_limit')
+            if limit is not None:
+                eligibility += f'; {saved_usage(engine)}/{limit} requests this UTC month'
+            licence = policy['sources'].get(engine, {}).get('data_licence')
+            if licence:
+                eligibility += f'; data licence: {licence}'
             print(f'  {engine}: {eligibility}')
     print('Specialist routes: ' + ', '.join(policy['specialists'].values()) + '; direct public URL reading')
     print('Status checks only local configuration and saved limits; it does not probe providers or the model.')
@@ -333,18 +354,21 @@ def main():
             if not claude:
                 raise RuntimeError('Claude Code is not on PATH. Install it or open your existing Claude Code shell.')
             check_profile(create=True)
+            policy = search_policy()
+            tools = (*SESSION_TOOLS, 'docs_search') if policy.get('local_docs') is True else SESSION_TOOLS
+            allowed_tools = ','.join(f'mcp__searxng__{tool}' for tool in tools)
             model = {name: os.environ.get(name, '') for name in ('ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY')}
         print(f'Local SearXNG {start_service()} at {ENDPOINT}.', flush=True)
         if bounded or verified:
             guidance = route_guidance() + ('\n' + SELECTION_GUIDANCE if verified else '')
             direct = command(claude, ACTIVE_CONFIG, routing=guidance)
-            direct += ['--allowedTools', SESSION_TOOLS, '--print', '--no-session-persistence', '--permission-mode',
+            direct += ['--allowedTools', allowed_tools, '--print', '--no-session-persistence', '--permission-mode',
                        'dontAsk', '--max-turns', '4']
-            specialists = set(search_policy()['specialists'].values()) if verified else None
+            specialists = set(policy['specialists'].values()) if verified else None
             return run_answer(direct, prompt, ROOT, model, verified_specialists=specialists)
         if not service_only:
             launcher = ROOT / 'evaluation/mcp_selection/replacement/local_profile.py'
-            args = [sys.executable, '-B', str(launcher), '--allowedTools', SESSION_TOOLS]
+            args = [sys.executable, '-B', str(launcher), '--allowedTools', allowed_tools]
             if prompt:
                 args += ['--print', '--no-session-persistence', '--permission-mode', 'dontAsk', '--max-turns', '4', '--', prompt]
             os.execv(sys.executable, args)

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 // Fixture: the same URL returned by two engines dedupes to one result and
 // utm tracking parameters are canonicalised. Own process/state (the policy is
-// captured at module load and preferred engines are capped at three).
+// captured at module load and preferred engines are capped at four).
 const stateDir = mkdtempSync(join(tmpdir(), 'osws-dedupe-'));
 process.env.OSWS_SEARCH_STATE = join(stateDir, 'state.sqlite3');
 process.env.OSWS_SEARCH_POLICY = JSON.stringify({
