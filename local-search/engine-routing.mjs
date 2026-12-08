@@ -22,6 +22,10 @@ const CAPTCHA_RETRY_MS = Number(process.env.OSWS_CAPTCHA_RETRY_MS ?? 21600000) |
 //    window instead, bounded by the shared search deadline. The per-engine
 //    reservation policy itself is unchanged — this only times submission.
 const WAIT_FOR_ENGINE_MS = Number(process.env.OSWS_WAIT_FOR_ENGINE_MS ?? 0) || 0;
+// Optional bounded wait for the single relaxed retry. Default off; general
+// provider waiting above remains off unless explicitly configured.
+const RELAX_WAIT_MS = Number(process.env.OSWS_RELAX_WAIT_MS ?? 0) || 0;
+const PACING_DISPATCH_MARGIN_MS = 500;
 // Phase 2: exact technical identifiers can be answered by a single
 // authoritative JSON record. Off unless the generated profile enables it.
 const TECHNICAL_LOOKUP = process.env.OSWS_TECHNICAL_LOOKUP === '1' ||
@@ -501,13 +505,18 @@ const delayMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Paced reservation check: returns null once a window opens, or the
 // unavailability reason when the (optional) wait budget runs out.
-export async function waitForReservation(engine, timeout, remainingBudgetMs = Infinity) {
+export async function waitForReservation(engine, timeout, remainingBudgetMs = Infinity,
+                                           waitMs = WAIT_FOR_ENGINE_MS, deadline = null) {
     let unavailable = reserveProjectSource(engine, timeout);
-    if (unavailable === null || WAIT_FOR_ENGINE_MS <= 0) return unavailable;
-    const waitDeadline = performance.now()
-        + Math.min(WAIT_FOR_ENGINE_MS, Math.max(0, remainingBudgetMs - 500));
-    while (unavailable !== null && performance.now() < waitDeadline) {
-        await delayMs(2000);
+    if (unavailable === null || waitMs <= 0) return unavailable;
+    const absoluteDeadline = Number.isFinite(deadline)
+        ? deadline : performance.now() + remainingBudgetMs;
+    const waitDeadline = Math.min(performance.now() + waitMs, absoluteDeadline - 500);
+    while (unavailable !== null) {
+        const remainingWait = waitDeadline - performance.now();
+        if (remainingWait <= 0) break;
+        const opensIn = Math.max(0, reservationAvailability(engine).until_ms - Date.now());
+        await delayMs(Math.max(1, Math.min(2000, remainingWait, opensIn || 2000)));
         unavailable = reserveProjectSource(engine, timeout);
     }
     return unavailable;
@@ -538,7 +547,8 @@ export function pacingDecision(now, untilMs, remainingBudgetMs) {
     // Skip only when the window opens after the shared deadline; waits that
     // fit remain the caller's (waitForReservation) responsibility, which
     // applies its own dispatch margin and wait cap.
-    const budget = Number.isFinite(remainingBudgetMs) ? Math.max(0, remainingBudgetMs) : Infinity;
+    const budget = Number.isFinite(remainingBudgetMs)
+        ? Math.max(0, remainingBudgetMs - PACING_DISPATCH_MARGIN_MS) : Infinity;
     if (wait <= budget) return {action: 'wait', wait_ms: wait};
     return {action: 'skip', wait_ms: wait, reason: 'pacing exceeds deadline'};
 }
@@ -762,7 +772,8 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
         attempted: [], failures: [], pacing: [], cleanEmpty: false,
         literalEmpty: false, sawResults: false, providerProblems: false,
         last: { results: [] } };
-    const runPass = async (searchQuery, passIntent, deadline) => {
+    const runPass = async (searchQuery, passIntent, deadline,
+                           waitMs = WAIT_FOR_ENGINE_MS, track = null) => {
         for (const engine of engines) {
             const remaining = Math.floor(deadline - performance.now());
             if (remaining < 100) {
@@ -782,19 +793,43 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
                 state.pacing.push({engine, projected_wait_ms: decision.wait_ms,
                     waited_ms: 0, outcome: paused ? 'paused' : 'skipped',
                     ...(paused ? {status: availability.status} : {})});
+                if (track) track.blocked = paused ? 'provider' : 'deadline';
                 continue;
             }
             const waitStart = performance.now();
-            const unavailable = await waitForReservation(engine, timeout, remaining);
-            state.pacing.push({engine, projected_wait_ms: decision.wait_ms,
-                waited_ms: Math.round(performance.now() - waitStart),
-                outcome: unavailable ? 'unavailable' : 'dispatched'});
+            const unavailable = await waitForReservation(engine, timeout, remaining, waitMs, deadline);
+            const waitedMs = Math.round(performance.now() - waitStart);
             if (unavailable) {
+                state.pacing.push({engine, projected_wait_ms: decision.wait_ms,
+                    waited_ms: waitedMs, outcome: 'unavailable'});
                 state.failures.push([engine, unavailable]);
+                if (track) {
+                    const remainingNow = deadline - performance.now();
+                    track.blocked = /paused:|quota|throttl|captcha|access denied/iu.test(unavailable)
+                        ? 'provider'
+                        : remainingNow < 100 || decision.wait_ms > Math.max(0, remaining - PACING_DISPATCH_MARGIN_MS)
+                            ? 'deadline' : 'pacing';
+                }
                 continue;
             }
+            const remainingAfterWait = Math.floor(deadline - performance.now());
+            if (remainingAfterWait < 100) {
+                state.pacing.push({engine, projected_wait_ms: decision.wait_ms,
+                    waited_ms: waitedMs, outcome: 'skipped',
+                    reason: 'shared search deadline exhausted after wait'});
+                state.failures.push([engine, 'shared search deadline exhausted after wait']);
+                if (track && !track.blocked) track.blocked = 'deadline';
+                continue;
+            }
+            // Leave a small dispatch margin so the request timeout cannot consume
+            // the entire remaining budget after timer/scheduling overhead.
+            const sendTimeout = Math.min(
+                policy.sources[engine]?.attempt_ms ?? policy.attempt_ms, remainingAfterWait - 50);
+            state.pacing.push({engine, projected_wait_ms: decision.wait_ms,
+                waited_ms: waitedMs, outcome: 'dispatched'});
+            if (track) { track.dispatched += 1; track.engines.push(engine); }
             try {
-                const data = await send(engine, timeout, passIntent?.specialist === engine && passIntent.specialistQuery || searchQuery);
+                const data = await send(engine, sendTimeout, passIntent?.specialist === engine && passIntent.specialistQuery || searchQuery);
                 const rawHits = data.results;
                 const hits = rawHits.filter(hit => usable(hit, minScore, site));
                 const allProblems = (data.unresponsive_engines ?? []).filter(item =>
@@ -866,8 +901,12 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
         const candidate = relaxQuery(query);
         if (candidate && deadline - performance.now() >= 100) {
             const relaxedIntent = classifySearch(candidate);
-            await runPass(candidate, relaxedIntent, deadline);
+            const relaxTrack = {dispatched: 0, blocked: null, engines: []};
+            await runPass(candidate, relaxedIntent, deadline, RELAX_WAIT_MS, relaxTrack);
             relaxedQuery = candidate;
+            state.relaxedDispatched = relaxTrack.dispatched > 0;
+            state.relaxedBlocked = relaxTrack.dispatched > 0 ? null : (relaxTrack.blocked || 'unknown');
+            state.relaxedEngines = relaxTrack.engines;
         }
     }
     const { candidates, enough, failures, attempted, cleanEmpty } = state;
@@ -884,7 +923,11 @@ export async function searchInOrder(engines, budgetMs, minScore, query, send, ha
                 evidence_state: candidates.size ? 'candidate_leads' : cleanEmpty ? 'insufficient_evidence' : 'provider_unavailable',
                 publisher_pages_verified: false, ...(intent.category === 'fresh' ? {publication_date_verified: false} : {}),
                 ...(indexInScope && intent.advisory ? {publisher_index: index} : {}),
-                ...(relaxedQuery ? {relaxed_query: relaxedQuery} : {})}};
+                ...(relaxedQuery ? {relaxed_query: relaxedQuery,
+                    relaxed_dispatch_attempted: state.relaxedDispatched === true,
+                    relaxed_blocked: state.relaxedBlocked ?? null,
+                    relaxed_engines: state.relaxedEngines ?? [],
+                    relaxed_served: candidates.size > 0} : {})}};
     }
     return { data: { ...state.last, unresponsive_engines: failures,
         engine_attempts: attempted, pacing_events: state.pacing },

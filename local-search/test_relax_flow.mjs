@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { test, after } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 // Behavioural fixture: an over-quoted query that clean-empties triggers ONE
 // bounded relaxed retry; the relaxed pass is served and its results become
@@ -10,10 +11,11 @@ import { join } from 'node:path';
 // provider cooldown performs no retry (it is not a clean empty).
 const stateDir = mkdtempSync(join(tmpdir(), 'osws-relaxflow-'));
 process.env.OSWS_SEARCH_STATE = join(stateDir, 'state.sqlite3');
-// Relaxation's retry must wait out the engine's own pacing reservation —
-// exactly the E2 configuration (relaxation + paced wait enabled together).
+// Relaxation's retry must wait out the engine's own pacing reservation.
+// The relaxed pass uses its own bounded allowance; general waiting stays off.
 process.env.OSWS_QUERY_RELAX = '1';
-process.env.OSWS_WAIT_FOR_ENGINE_MS = '3000';
+process.env.OSWS_WAIT_FOR_ENGINE_MS = '0';
+process.env.OSWS_RELAX_WAIT_MS = '4000';
 process.env.OSWS_SEARCH_POLICY = JSON.stringify({
     preferred: ['tester'],
     sources: {tester: {min_interval_ms: 200}},
@@ -23,6 +25,12 @@ process.env.OSWS_SEARCH_POLICY = JSON.stringify({
     adaptive: true,
 });
 after(() => rmSync(stateDir, {force: true, recursive: true}));
+
+beforeEach(() => {
+    const db = new DatabaseSync(process.env.OSWS_SEARCH_STATE);
+    try { db.exec('DELETE FROM source_state; DELETE FROM search_failures;'); }
+    finally { db.close(); }
+});
 
 const router = await import('./build-budgeted/dist/engine-routing.mjs');
 

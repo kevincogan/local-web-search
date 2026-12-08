@@ -137,6 +137,14 @@ def mwmbl_enabled(policy):
     return bool(policy and policy.get('sources', {}).get('mwmbl', {}).get('min_interval_ms') is not None)
 
 
+def active_general_sources(policy):
+    """General providers the router may schedule; disabled null intervals are excluded."""
+    if not policy:
+        return set()
+    sources = policy.get('sources', {})
+    return {name for name in policy.get('preferred', []) if sources.get(name, {}).get('min_interval_ms') is not None}
+
+
 def servers(cli, base=ENDPOINT, *, policy=None, state=STATE):
     node = which('node')
     if mwmbl_enabled(policy):
@@ -156,6 +164,11 @@ def servers(cli, base=ENDPOINT, *, policy=None, state=STATE):
         'URL_READ_MAX_CONTENT_LENGTH_BYTES=2000000', 'FETCH_TIMEOUT_MS=5000',
         *([f'OSWS_SEARCH_POLICY={json.dumps(policy, separators=(",", ":"))}',
            f'OSWS_SEARCH_STATE={state}'] if policy is not None else []),
+        *(['OSWS_QUERY_RELAX=1'] if policy and policy.get('query_relax') is True else []),
+        *([f"OSWS_WAIT_FOR_ENGINE_MS={policy['wait_for_engine_ms']}"]
+          if policy and type(policy.get('wait_for_engine_ms')) is int and policy['wait_for_engine_ms'] > 0 else []),
+        *([f"OSWS_RELAX_WAIT_MS={policy['relax_wait_ms']}"]
+          if policy and type(policy.get('relax_wait_ms')) is int and policy['relax_wait_ms'] > 0 else []),
         *(['OSWS_TECHNICAL_LOOKUP=1',
            f'OSWS_EVIDENCE_CACHE={LOCAL_SEARCH / ".evidence-cache.sqlite3"}']
           if policy and policy.get('technical_lookup') is True else []),

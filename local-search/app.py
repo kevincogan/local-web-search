@@ -17,7 +17,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'evaluation/mcp_selection/replacement'))
 from local_profile import (ACTIVE_CONFIG, BUILD, ENDPOINT, LOCAL_SEARCH, ROOT, SERVICE, STATE, activate_profile,
-                           command, route_guidance, search_policy, servers)
+                           active_general_sources, command, route_guidance, search_policy, servers)
 from answer_evidence import SELECTION_GUIDANCE
 from answer_task import run_answer
 
@@ -89,7 +89,8 @@ def ready():
     except (OSError, ValueError, TypeError, KeyError):
         return False
     policy = search_policy()
-    return enabled == (set(policy['preferred']) | set(policy['specialists'].values())) and name == 'Local project search'
+    required = active_general_sources(policy) | set(policy['specialists'].values())
+    return required <= enabled and name == 'Local project search'
 
 
 def start_service():

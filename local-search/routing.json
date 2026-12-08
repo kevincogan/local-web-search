@@ -13,7 +13,7 @@
       "min_interval_ms": 30000
     },
     "freeserp": {
-      "min_interval_ms": 30000
+      "min_interval_ms": 5000
     },
     "mwmbl": {
       "min_interval_ms": null,

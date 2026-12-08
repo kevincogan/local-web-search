@@ -46,6 +46,11 @@ test('pacing decision skips when the window exceeds the deadline', () => {
     assert.equal(d.wait_ms, 39000);
 });
 
+test('pacing decision reserves the dispatch margin', () => {
+    assert.equal(router.pacingDecision(1000, 6000, 5000).action, 'skip');
+    assert.equal(router.pacingDecision(1000, 5000, 5000).action, 'wait');
+});
+
 test('reservation availability reads the shared state without consuming it', () => {
     const until = Date.now() + 30000;
     db.prepare("INSERT OR REPLACE INTO source_state VALUES ('e1', ?, 'request budget')").run(until);
